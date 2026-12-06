@@ -1,0 +1,496 @@
+"""Local HTTP backend for the climbing-gym modification workflow.
+
+Stdlib ``http.server`` only.  Run::
+
+    python3 -m climbgym.server --db ./climbgym.db --host 127.0.0.1 --port 8000
+
+The API is JSON in / JSON out.  See README.md for the full calling guide.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import sqlite3
+import sys
+import urllib.parse
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+from . import domain
+from .db import connect as db_connect
+from .db import init_db, write_tx
+
+
+class ApiHandler(BaseHTTPRequestHandler):
+    DB_PATH: str = "climbgym.db"
+    daemon_threads = True
+    server_version = "ClimbGymBackend/1.0"
+
+    # -- plumbing -----------------------------------------------------------
+    def log_message(self, fmt: str, *args) -> None:  # quiet by default
+        if os.environ.get("CLIMBGYM_VERBOSE"):
+            sys.stderr.write("[http] %s - %s\n" % (self.address_string(),
+                                                    fmt % args))
+
+    def _send_json(self, status: int, payload) -> None:
+        data = json.dumps(payload, ensure_ascii=False, indent=2,
+                          default=str).encode("utf-8")
+        try:
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(data)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    def _read_json_body(self) -> dict:
+        length = int(self.headers.get("Content-Length") or 0)
+        if length <= 0:
+            return {}
+        raw = self.rfile.read(length)
+        try:
+            data = json.loads(raw.decode("utf-8"))
+        except (json.JSONDecodeError, UnicodeDecodeError) as e:
+            raise domain.DomainError(400, "bad_json",
+                                     f"请求体不是合法 JSON: {e}")
+        if not isinstance(data, dict):
+            raise domain.DomainError(400, "bad_body", "JSON 请求体必须是对象")
+        return data
+
+    def handle_request(self) -> None:
+        parsed = urllib.parse.urlsplit(self.path)
+        path = parsed.path
+        query = {k: v[0] for k, v in
+                 urllib.parse.parse_qs(parsed.query).items()}
+        body: dict = {}
+        if self.command in ("POST", "PUT", "PATCH"):
+            try:
+                body = self._read_json_body()
+            except domain.DomainError as e:
+                self._send_json(e.status, {"error": {
+                    "code": e.code, "message": e.message,
+                    "details": e.details}})
+                return
+
+        conn = db_connect(self.DB_PATH)
+        try:
+            for method, pattern, fn in ROUTES:
+                if method != self.command:
+                    continue
+                m = re.match(pattern, path)
+                if not m:
+                    continue
+                status, payload = fn(conn, m, body, query)
+                self._send_json(status, payload)
+                return
+            self._send_json(404, {"error": {
+                "code": "not_found",
+                "message": f"无此路由: {self.command} {path}"}})
+        except domain.DomainError as e:
+            self._send_json(e.status, {"error": {
+                "code": e.code, "message": e.message,
+                "details": e.details}})
+        except sqlite3.IntegrityError as e:
+            self._send_json(409, {"error": {
+                "code": "integrity_error", "message": f"数据库约束冲突: {e}"}})
+        except Exception as e:  # noqa: BLE001 - last-resort 500
+            sys.stderr.write(f"[server] unhandled: {e!r}\n")
+            self._send_json(500, {"error": {
+                "code": "internal_error", "message": str(e)}})
+        finally:
+            conn.close()
+
+    def do_GET(self) -> None:
+        self.handle_request()
+
+    def do_POST(self) -> None:
+        self.handle_request()
+
+
+# ---------------------------------------------------------------------------
+# Route handlers: each returns (http_status, jsonable_payload)
+# ---------------------------------------------------------------------------
+
+def h_index(conn, m, body, q):
+    return 200, {
+        "service": "climbgym-backend",
+        "description": "室内攀岩馆共用岩点改装协调后端（本地模拟，不接设备）",
+        "version": "1.0.0",
+        "endpoints": sorted({p for _, p, _ in ROUTE_PATHS}),
+        "docs": "见 README.md《调用说明》",
+    }
+
+
+def h_health(conn, m, body, q):
+    seq = conn.execute("SELECT COALESCE(MAX(seq),0) FROM op_log").fetchone()[0]
+    db_file = conn.execute("PRAGMA database_list").fetchone()[2]
+    return 200, {"status": "ok", "db_path": db_file or ApiHandler.DB_PATH,
+                 "operation_seq": seq}
+
+
+# -- walls / platforms / holes ---------------------------------------------
+
+def h_create_wall(conn, m, body, q):
+    with write_tx(conn):
+        return 201, domain.create_wall(conn, body)
+
+
+def h_list_walls(conn, m, body, q):
+    walls = domain._rows(conn, "SELECT * FROM walls ORDER BY id")
+    for w in walls:
+        w["platform_count"] = conn.execute(
+            "SELECT COUNT(*) FROM platforms WHERE wall_id=?", (w["id"],)).fetchone()[0]
+        w["hole_count"] = conn.execute(
+            "SELECT COUNT(*) FROM holes WHERE wall_id=?", (w["id"],)).fetchone()[0]
+    return 200, {"walls": walls}
+
+
+def h_get_wall(conn, m, body, q):
+    return 200, domain.wall_json(conn, int(m.group("wid")))
+
+
+def h_add_platform(conn, m, body, q):
+    with write_tx(conn):
+        return 201, domain.add_platform(conn, int(m.group("wid")), body)
+
+
+def h_add_hole(conn, m, body, q):
+    with write_tx(conn):
+        return 201, domain.add_hole(conn, int(m.group("wid")), body)
+
+
+def h_list_platforms(conn, m, body, q):
+    return 200, {"platforms": domain._rows(
+        conn, """SELECT p.*, w.code AS wall_code, w.name AS wall_name
+                 FROM platforms p JOIN walls w ON w.id=p.wall_id ORDER BY p.id""")}
+
+
+def h_list_holes(conn, m, body, q):
+    holes = []
+    for h in domain._rows(conn, """
+            SELECT h.*, w.code AS wall_code, w.name AS wall_name
+            FROM holes h JOIN walls w ON w.id=h.wall_id ORDER BY h.id"""):
+        hj = domain.hole_json(conn, h["id"])
+        h["current_installation"] = hj.get("current_installation")
+        holes.append(h)
+    return 200, {"holes": holes}
+
+
+# -- routes -----------------------------------------------------------------
+
+def h_create_route(conn, m, body, q):
+    with write_tx(conn):
+        return 201, domain.create_route(conn, body)
+
+
+def h_list_routes(conn, m, body, q):
+    ids = [r["id"] for r in domain._rows(conn, "SELECT id FROM routes ORDER BY id")]
+    return 200, {"routes": [domain.route_json(conn, rid) for rid in ids]}
+
+
+def h_get_route(conn, m, body, q):
+    return 200, domain.route_json(conn, int(m.group("rid")))
+
+
+def h_create_version(conn, m, body, q):
+    with write_tx(conn):
+        return 201, domain.create_route_version(conn, int(m.group("rid")), body)
+
+
+def h_get_version(conn, m, body, q):
+    vid = int(m.group("vid"))
+    g = domain.version_graph(conn, vid)
+    pmap = domain.platforms_map(conn)
+    hmap = domain.holes_map(conn)
+    g["entry_platform"] = domain.platform_view(pmap, g["entry_platform_id"])
+    g["exit_platforms"] = [domain.platform_view(pmap, pid)
+                           for pid in g["exit_platform_ids"]]
+    for t in g["transitions"]:
+        t["from_platform"] = domain.platform_view(pmap, t["from_platform_id"])
+        t["to_platform"] = domain.platform_view(pmap, t["to_platform_id"])
+        t["required_holes"] = [
+            {"hole_id": hid, "hole_code": hmap.get(hid, {}).get("code")}
+            for hid in t["hole_ids"]]
+    return 200, g
+
+
+# -- installations / inspections / faults ---------------------------------
+
+def h_install_hold(conn, m, body, q):
+    with write_tx(conn):
+        return 201, domain.install_hold(conn, int(m.group("hid")), body)
+
+
+def h_remove_installation(conn, m, body, q):
+    with write_tx(conn):
+        return 200, domain.remove_installation(conn, int(m.group("iid")), body)
+
+
+def h_list_installations(conn, m, body, q):
+    current_only = q.get("current", "") in ("1", "true", "yes")
+    hole_id = int(q["hole_id"]) if q.get("hole_id") else None
+    return 200, {"installations": domain.list_installations(
+        conn, current_only=current_only, hole_id=hole_id)}
+
+
+def h_get_installation(conn, m, body, q):
+    return 200, domain.installation_view(conn, int(m.group("iid")))
+
+
+def h_add_inspection(conn, m, body, q):
+    with write_tx(conn):
+        return 201, domain.add_inspection(conn, int(m.group("iid")), body)
+
+
+def h_report_fault(conn, m, body, q):
+    with write_tx(conn):
+        return 201, domain.report_fault(conn, body)
+
+
+def h_list_faults(conn, m, body, q):
+    active_only = q.get("active", "") in ("1", "true", "yes")
+    return 200, {"faults": domain.list_faults(conn, active_only=active_only)}
+
+
+def h_resolve_fault(conn, m, body, q):
+    with write_tx(conn):
+        return 200, domain.resolve_fault(conn, int(m.group("fid")), body)
+
+
+# -- orders -----------------------------------------------------------------
+
+def h_create_order(conn, m, body, q):
+    with write_tx(conn):
+        return 201, domain.create_order(conn, body)
+
+
+def h_list_orders(conn, m, body, q):
+    status = q.get("status", "active")
+    if status == "all":
+        rows = domain._rows(conn, "SELECT id FROM orders ORDER BY id")
+    else:
+        rows = domain._rows(conn, "SELECT id FROM orders WHERE status=? ORDER BY id",
+                            (status,))
+    return 200, {"orders": [domain.order_json(conn, conn.execute(
+        "SELECT * FROM orders WHERE id=?", (r["id"],)).fetchone()) for r in rows]}
+
+
+def h_get_order(conn, m, body, q):
+    o = conn.execute("SELECT * FROM orders WHERE id=?",
+                     (int(m.group("oid")),)).fetchone()
+    if o is None:
+        raise domain.DomainError(404, "order_not_found", "训练单不存在")
+    return 200, domain.order_json(conn, o)
+
+
+def h_order_next(conn, m, body, q):
+    return 200, domain.next_transitions(conn, int(m.group("oid")))
+
+
+def h_claim(conn, m, body, q):
+    tid = body.get("transition_id")
+    if tid is None:
+        raise domain.DomainError(400, "missing_transition",
+                                 "body 需要 transition_id")
+    with write_tx(conn):
+        return 201, domain.claim_step(conn, int(m.group("oid")), int(tid))
+
+
+def h_cancel_order(conn, m, body, q):
+    with write_tx(conn):
+        return 200, domain.cancel_order(conn, int(m.group("oid")), body)
+
+
+def h_get_instruction(conn, m, body, q):
+    return 200, domain.instruction_json(conn, int(m.group("iid")))
+
+
+def h_report(conn, m, body, q):
+    with write_tx(conn):
+        return 200, domain.report_step(conn, int(m.group("iid")), body)
+
+
+# -- modifications ----------------------------------------------------------
+
+def h_evaluate_modification(conn, m, body, q):
+    return 200, domain.evaluate_batch(conn, body.get("items"))
+
+
+def h_submit_modification(conn, m, body, q):
+    # submit_modification manages its own IMMEDIATE transaction so that a
+    # rejected batch can still be persisted as a rejected record.
+    mod = domain.submit_modification(conn, body)
+    return 201, mod
+
+
+def h_list_modifications(conn, m, body, q):
+    rows = domain._rows(conn, "SELECT id FROM modifications ORDER BY id DESC")
+    return 200, {"modifications": [
+        domain.modification_json(conn, conn.execute(
+            "SELECT * FROM modifications WHERE id=?", (r["id"],)).fetchone())
+        for r in rows]}
+
+
+def h_get_modification(conn, m, body, q):
+    mrow = conn.execute("SELECT * FROM modifications WHERE id=?",
+                        (int(m.group("mid")),)).fetchone()
+    if mrow is None:
+        raise domain.DomainError(404, "modification_not_found", "改装批次不存在")
+    return 200, domain.modification_json(conn, mrow)
+
+
+# -- admin ------------------------------------------------------------------
+
+def h_assistance(conn, m, body, q):
+    orders = []
+    for o in conn.execute("SELECT * FROM orders WHERE status='active' ORDER BY id"):
+        oj = domain.order_json(conn, o)
+        if oj["assistance_required"]:
+            orders.append(oj)
+    return 200, {"count": len(orders),
+                 "message": "以下训练单需要现场协助（含训练员/选手信息）",
+                 "orders": orders}
+
+
+def h_overview(conn, m, body, q):
+    def count(sql, args=()):
+        return conn.execute(sql, args).fetchone()[0]
+    active_faults = domain.list_faults(conn, active_only=True)
+    pending = domain._rows(
+        conn, """SELECT i.id, i.instr_no, i.order_id, o.order_no, o.climber_code
+                 FROM instructions i JOIN orders o ON o.id=i.order_id
+                 WHERE i.status='pending' ORDER BY i.id""")
+    assisted = [o["order_no"] for o in conn.execute(
+        "SELECT * FROM orders WHERE status='active'")
+        if domain.order_json(conn, o)["assistance_required"]]
+    return 200, {
+        "counts": {
+            "walls": count("SELECT COUNT(*) FROM walls"),
+            "platforms": count("SELECT COUNT(*) FROM platforms"),
+            "holes": count("SELECT COUNT(*) FROM holes"),
+            "installations_total": count("SELECT COUNT(*) FROM installations"),
+            "installations_current": count(
+                "SELECT COUNT(*) FROM installations WHERE removed_at IS NULL"),
+            "inspections": count("SELECT COUNT(*) FROM inspections"),
+            "faults_active": count(
+                "SELECT COUNT(*) FROM faults WHERE resolved_at IS NULL"),
+            "routes": count("SELECT COUNT(*) FROM routes"),
+            "route_versions": count("SELECT COUNT(*) FROM route_versions"),
+            "orders_active": count("SELECT COUNT(*) FROM orders WHERE status='active'"),
+            "orders_completed": count(
+                "SELECT COUNT(*) FROM orders WHERE status='completed'"),
+            "orders_cancelled": count(
+                "SELECT COUNT(*) FROM orders WHERE status='cancelled'"),
+            "instructions_pending": count(
+                "SELECT COUNT(*) FROM instructions WHERE status='pending'"),
+            "modifications_applied": count(
+                "SELECT COUNT(*) FROM modifications WHERE status='applied'"),
+            "modifications_rejected": count(
+                "SELECT COUNT(*) FROM modifications WHERE status='rejected'"),
+            "op_log_seq": count("SELECT COALESCE(MAX(seq),0) FROM op_log"),
+        },
+        "active_faults": active_faults,
+        "pending_instructions": pending,
+        "assistance_order_nos": assisted,
+    }
+
+
+def h_ops(conn, m, body, q):
+    limit = min(int(q.get("limit", "100")), 1000)
+    rows = domain._rows(conn,
+                        "SELECT * FROM op_log ORDER BY seq DESC LIMIT ?", (limit,))
+    return 200, {"total_seq": conn.execute(
+        "SELECT COALESCE(MAX(seq),0) FROM op_log").fetchone()[0],
+        "operations": list(reversed(rows))}
+
+
+# -- route table ------------------------------------------------------------
+
+ROUTES = [
+    ("GET", r"^/$", h_index),
+    ("GET", r"^/api/health$", h_health),
+
+    ("POST", r"^/api/walls$", h_create_wall),
+    ("GET", r"^/api/walls$", h_list_walls),
+    ("GET", r"^/api/walls/(?P<wid>\d+)$", h_get_wall),
+    ("POST", r"^/api/walls/(?P<wid>\d+)/platforms$", h_add_platform),
+    ("POST", r"^/api/walls/(?P<wid>\d+)/holes$", h_add_hole),
+    ("GET", r"^/api/platforms$", h_list_platforms),
+    ("GET", r"^/api/holes$", h_list_holes),
+
+    ("POST", r"^/api/routes$", h_create_route),
+    ("GET", r"^/api/routes$", h_list_routes),
+    ("GET", r"^/api/routes/(?P<rid>\d+)$", h_get_route),
+    ("POST", r"^/api/routes/(?P<rid>\d+)/versions$", h_create_version),
+    ("GET", r"^/api/route-versions/(?P<vid>\d+)$", h_get_version),
+
+    ("POST", r"^/api/holes/(?P<hid>\d+)/install$", h_install_hold),
+    ("POST", r"^/api/installations/(?P<iid>\d+)/remove$", h_remove_installation),
+    ("GET", r"^/api/installations$", h_list_installations),
+    ("GET", r"^/api/installations/(?P<iid>\d+)$", h_get_installation),
+    ("POST", r"^/api/installations/(?P<iid>\d+)/inspections$", h_add_inspection),
+
+    ("POST", r"^/api/faults$", h_report_fault),
+    ("GET", r"^/api/faults$", h_list_faults),
+    ("POST", r"^/api/faults/(?P<fid>\d+)/resolve$", h_resolve_fault),
+
+    ("POST", r"^/api/orders$", h_create_order),
+    ("GET", r"^/api/orders$", h_list_orders),
+    ("GET", r"^/api/orders/(?P<oid>\d+)$", h_get_order),
+    ("GET", r"^/api/orders/(?P<oid>\d+)/next$", h_order_next),
+    ("POST", r"^/api/orders/(?P<oid>\d+)/claims$", h_claim),
+    ("POST", r"^/api/orders/(?P<oid>\d+)/cancel$", h_cancel_order),
+
+    ("GET", r"^/api/instructions/(?P<iid>\d+)$", h_get_instruction),
+    ("POST", r"^/api/instructions/(?P<iid>\d+)/reports$", h_report),
+
+    ("POST", r"^/api/modifications/evaluate$", h_evaluate_modification),
+    ("POST", r"^/api/modifications$", h_submit_modification),
+    ("GET", r"^/api/modifications$", h_list_modifications),
+    ("GET", r"^/api/modifications/(?P<mid>\d+)$", h_get_modification),
+
+    ("GET", r"^/api/assistance$", h_assistance),
+    ("GET", r"^/api/overview$", h_overview),
+    ("GET", r"^/api/ops$", h_ops),
+]
+
+ROUTE_PATHS = [(method, pattern) for method, pattern, _ in ROUTES]
+
+
+def make_server(db_path: str, host: str = "127.0.0.1", port: int = 0) -> ThreadingHTTPServer:
+    init_db(db_path).close()
+    handler = type("BoundApiHandler", (ApiHandler,), {"DB_PATH": str(db_path)})
+    httpd = ThreadingHTTPServer((host, port), handler)
+    httpd.daemon_threads = True
+    return httpd
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="ClimbGym local HTTP backend")
+    parser.add_argument("--db", default=os.environ.get("CLIMBGYM_DB", "climbgym.db"),
+                        help="SQLite 数据库路径（默认 ./climbgym.db 或 $CLIMBGYM_DB）")
+    parser.add_argument("--host", default=os.environ.get("CLIMBGYM_HOST", "127.0.0.1"))
+    parser.add_argument("--port", type=int,
+                        default=int(os.environ.get("CLIMBGYM_PORT", "8000")))
+    args = parser.parse_args(argv)
+
+    httpd = make_server(args.db, args.host, args.port)
+    host, port = httpd.server_address[:2]
+    print(f"ClimbGym backend listening on http://{host}:{port}  (db={args.db})")
+    print("API 说明见 README.md；按 Ctrl+C 停止。")
+    try:
+        httpd.serve_forever(poll_interval=0.2)
+    except KeyboardInterrupt:
+        print("\n shutting down ...")
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,568 @@
+# ClimbGym — 室内攀岩馆共用岩点改装协调后端
+
+用 **Python 3.11 标准库 + SQLite** 实现的本地 HTTP 后端，用数据模拟现场，
+**不连接任何真实设备**。面向三类操作角色和管理员：
+
+- **路线员**：登记墙面、落脚台、孔位，定义线路（单向过渡 + 必须孔位 + 入口/出口）。
+- **训练员**：查询某张体验单当前可走的过渡、请领一步、查看单状态。
+- **改装员**：提交多孔位拆装批次；服务在所有未结单仍有离场路径时才整批确认。
+- **现场**：接收稳定指令、回报 `arrived/stayed`、直接上报岩点缺陷、修理后复检。
+- **管理员**：只读评估“一次计划改装现在能不能做”，并查看故障后哪些人需要现场协助。
+
+所有状态落在 SQLite，**重启进程后可继续办理**；并发写经
+`BEGIN IMMEDIATE` 串行化，`op_log.seq` 给出所有状态变更的完整先后顺序。
+
+---
+
+## 1. 快速开始
+
+要求：Python ≥ 3.11（只用标准库，无需 `pip install`）。
+
+```bash
+# 启动 HTTP 服务（默认 127.0.0.1:8000，数据库 ./climbgym.db）
+python3 -m climbgym.server --db ./climbgym.db --host 127.0.0.1 --port 8000
+
+# 或用环境变量
+CLIMBGYM_DB=/tmp/gym.db CLIMBGYM_PORT=8000 python3 -m climbgym.server
+
+# 运行可运行样例（自动建库、起服务、走完剧情、重启验证）
+python3 sample.py                 # 默认数据库 /workspace/data/sample.db，每次重建
+python3 sample.py --db /tmp/demo.db
+
+# 运行自动化测试（18 个用例，含并发请领/并发回报/重启）
+python3 -m unittest discover -s tests -v
+```
+
+启动后：
+
+```bash
+curl http://127.0.0.1:8000/api/health
+# {"status":"ok","db_path":"./climbgym.db","operation_seq":0}
+curl http://127.0.0.1:8000/        # 服务与路由索引
+```
+
+---
+
+## 2. 业务规则（实现中固化的不变量）
+
+1. **墙面 → 落脚台 / 孔位**。落脚台是等待点，不依赖岩点，选手可在台上等待。
+2. **孔位**是墙上的固定位置；**岩点安装（installation）**是一次具体安装记录。
+   每个孔位至多一件 `removed_at IS NULL` 的当前安装（数据库部分唯一索引强制）。
+   同一件岩点拆下再装 = **新的安装编号**，检验记录必须挂在这次安装上，不继承旧结论。
+3. 一条**线路版本**由入口（1 个）、出口（≥1 个）和若干**单向过渡**组成；
+   每条过渡列出若干**必须可用的孔位**（可为空列表，表示不依赖岩点的台间移动）。
+   线路允许分叉与环；不同过渡、不同线路可引用同一孔位（共用岩点）。
+4. 一个孔位上的当前安装**可用**当且仅当：
+   - 它是当前安装（未拆除）；
+   - 针对它的**最新一条检验结果是 `pass`**（从未检验 / 最新 `fail` 都不可用）；
+   - 它没有 `resolved_at IS NULL` 的活跃故障。
+5. **训练单固定使用开单时的线路版本**（`orders.route_version_id`）；之后线路发新版
+   不影响老单。开单时从入口沿“当前可用过渡”能 BFS 到任一出口才发单，否则 `409 no_exit_path`。
+6. 一张单**同时至多有一步结果未明**（`orders.pending_instruction_id`）。请领时：
+   - 过渡必须属于本单固定版本、从最后确认位置出发、且该单未在本单上判过“没走成”；
+   - 过渡所需每个孔位都要解析到**可用的当前安装**，并把这些**具体安装编号快照**进指令；
+   - **双结果安全闸门**：在当前世界下
+     - 成功（到达目的台）后，从目的台仍能到任一出口；
+     - 未走成（留在原台，且本过渡对该单永久禁用）后，从原台仍能到任一出口。
+     任一不满足 → `409 claim_unsafe`，不能请领。
+7. 请领成功即生成**稳定指令**（`INS-xxxx`，含实际安装编号列表），现场凭此施工/保护。
+8. 现场回报只有两种终态：
+   - `arrived`：确认到达目的台，更新确认位置；若目的台是该版本出口 → 订单 `completed`（**只有到达出口才正常结单**）；否则继续。
+   - `stayed`：仍在原台；在 `order_failed_transitions` 记录该过渡对本单失败，本单以后不能再请领它（其他单不受影响）。
+   - 回报后清除未决指针；未回报期间，订单的“可能位置”是 `{原台, 目的台}` 两个。
+9. **回报重送与冲突**：一条指令只受理一条结果。相同结果（或相同幂等键）重送返回
+   `duplicated:true` 与原报告；不同结果 → `409 conflicting_report`；
+   指向已不是当前未决步骤的旧指令且无受理记录 → `409 stale_report`（防御性），
+   任何旧回报都不会推进当前步骤。
+10. **计划改装批次**是一个原子操作，可含多个 `remove/install` 项，按提交顺序投影：
+    - `remove` 拆除孔位当前安装（可带 `installation_id` 校验）；
+    - `install` 在孔位装入新安装；同一孔位换装必须同批先 `remove` 再 `install`；
+    - 批次**新装的岩点在投影世界里一律不可用**（还没有针对新安装的检验）。
+11. 批次确认闸门（`POST /api/modifications` 与只读 `.../evaluate` 同一套分析）：
+    - 所有 `active` 未结单在**投影后世界**仍有完整离场路径：
+      - 无未决步骤：从最后确认位置检查（排除本单已失败过渡）；
+      - 有未决步骤：① 指令快照里的**每一个具体安装**在改装后仍存在、仍是该安装、
+        仍合格无故障（被拆/被新点替换都算不保证）；② 分别从**原台**（把未决过渡按
+        没走成加入禁用集）和**目的台**检查离场路径；
+    - 任一不满足 → 整批 `rejected`：写入一条 `rejected` 批次记录（含完整影响分析），
+      返回 `409 modification_rejected`，**现场与数据库状态不变**；响应/
+      `GET /api/modifications/{id}` 可查受影响订单、候选落脚台、未决指令、受影响过渡。
+12. **现场故障上报** `POST /api/faults` 与计划改装是完全不同的操作：只要是当前安装
+    就必须受理，哪怕它让某些单彻底无法离场。故障不改动订单位置与在途指令。
+13. 订单**需协助**是实时计算的：存在未决指令所列安装失效，或某个仍可能位置已无
+    可用离场路径 → `assistance_required=true`，请领会被 `409 assistance_required` 挡住
+    （`/api/assistance` 列出选手、教练、原因、可能位置）；但**原未决动作仍可如实回报**。
+    回报消除不确定性、或故障登记修理完成（`/faults/{id}/resolve`）并对**当前安装**
+    提交 `pass` 复检后，状态自动重算，可能恢复办理。
+14. 操作可查询：`/api/installations`、`/api/orders`、`/api/instructions/{id}`
+    （含原回报）、`/api/faults`、`/api/modifications`、`/api/ops`。
+
+---
+
+## 3. 数据模型（SQLite）
+
+| 表 | 作用 |
+| --- | --- |
+| `walls` | 墙面（唯一 code） |
+| `platforms` | 落脚台，`UNIQUE(wall_id, code)` |
+| `holes` | 岩点孔位，`UNIQUE(wall_id, code)` |
+| `installations` | 岩点安装记录；`removed_at IS NULL` 为当前安装；部分唯一索引保证一孔一当前件；`install_batch_id` 关联装入批次 |
+| `inspections` | 检验记录，每条针对一个 `installation_id`，`result=pass/fail` |
+| `faults` | 现场缺陷上报；`resolved_at` 为空 = 未修复 |
+| `routes` / `route_versions` | 线路 / 不可变版本（`UNIQUE(route_id, version_no)`） |
+| `route_version_entries` / `route_version_exits` | 版本入口 / 出口 |
+| `transitions` / `transition_holes` | 单向过渡 / 过渡必须孔位（有序） |
+| `orders` | 训练单（固定 `route_version_id`、最后确认 `position_id`、`pending_instruction_id`） |
+| `order_failed_transitions` | 某单上已判“没走成”的过渡（联合主键 order+transition） |
+| `instructions` / `instruction_holds` | 稳定指令 / 指令快照的实际安装编号 |
+| `reports` | 每条指令至多一条受理结果；`idempotency_key` 唯一支持重送 |
+| `modifications` / `modification_items` | 改装批次（applied/rejected + 计划/评估 JSON）与逐项记录 |
+| `op_log` | 全局操作序列，`seq INTEGER PRIMARY KEY AUTOINCREMENT` 即提交全序 |
+
+建表脚本见 `climbgym/db.py`（服务启动时自动 `CREATE TABLE IF NOT EXISTS`）。
+
+---
+
+## 4. 通用约定
+
+- 所有请求/响应均为 `application/json; charset=utf-8`；时间为 SQLite `datetime('now')`
+  的 UTC 文本 `YYYY-MM-DD HH:MM:SS`。
+- 成功状态：查询 `200`，创建类 `201`。
+- 错误统一形态：
+
+```json
+{ "error": { "code": "claim_unsafe", "message": "…", "details": { } } }
+```
+
+常见错误码：
+
+| HTTP | code | 含义 |
+| --- | --- | --- |
+| 400 | `bad_json` / `bad_body` / `missing_fields` / `bad_result` / `empty_batch` | 请求体或参数非法 |
+| 404 | `wall_not_found` / `route_not_found` / `version_not_found` / `hole_not_found` / `installation_not_found` / `fault_not_found` / `order_not_found` / `instruction_not_found` / `modification_not_found` / `transition_not_in_route` | 资源不存在 |
+| 409 | `wall_exists` / `platform_exists` / `hole_exists` / `route_exists` | 编号冲突 |
+| 409 | `hole_occupied` | 孔位已有当前安装 |
+| 409 | `installation_removed` / `installation_not_current` | 安装已拆除 / 不是当前安装 |
+| 409 | `no_exit_path` | 开单时无可用离场路径 |
+| 409 | `order_closed` / `step_pending` | 单已结束 / 已有未明步骤 |
+| 409 | `wrong_position` / `transition_failed_for_order` | 过渡起点不符 / 本单已失败过 |
+| 409 | `transition_unavailable` | 过渡所需孔位无合格可用安装 |
+| 409 | `claim_unsafe` | 双结果闸门不通过 |
+| 409 | `conflicting_report` / `stale_report` / `idempotency_key_used` | 回报冲突/迟到/幂等键复用 |
+| 409 | `fault_already_resolved` | 故障已登记修理 |
+| 409 | `modification_rejected` | 批次闸门未过（details 含完整评估与批次记录） |
+| 409 | `batch_conflict` / `batch_hole_conflict` / `installation_mismatch` | 批次项自相矛盾 |
+| 409 | `integrity_error` | 其他数据库约束冲突 |
+
+---
+
+## 5. API 调用说明
+
+> 下文用 `$B` 表示服务地址，如 `http://127.0.0.1:8000`；`$WID`、`$OID` 等为
+> 前一步返回的 id。所有写操作在一个 `BEGIN IMMEDIATE` 事务内完成“检查 + 写入”。
+
+### 5.1 路线员：墙面 / 落脚台 / 孔位
+
+```bash
+# 登记墙面
+curl -s -X POST $B/api/walls -H 'Content-Type: application/json' \
+  -d '{"code":"W-MAIN","name":"主馆"}'
+# -> 201 {"id":1,"code":"W-MAIN","name":"主馆", ...}
+
+# 墙面下登记落脚台（可在台上等待，不依赖岩点）
+curl -s -X POST $B/api/walls/1/platforms -H 'Content-Type: application/json' \
+  -d '{"code":"A","name":"入口台"}'
+
+# 登记孔位
+curl -s -X POST $B/api/walls/1/holes -H 'Content-Type: application/json' \
+  -d '{"code":"H2","name":"共享孔位"}'
+
+# 查询
+curl -s $B/api/walls                 # 墙面列表（含计数）
+curl -s $B/api/walls/1               # 墙面详情：platforms + holes（含当前安装/usable）
+curl -s $B/api/platforms             # 全部落脚台（带墙面 code）
+curl -s $B/api/holes                 # 全部孔位（带 current_installation）
+```
+
+### 5.2 路线员：线路与不可变版本
+
+`transitions[].hole_ids` 是孔位 id 数组；同一孔位可出现在多条过渡/多条线路中。
+入口不能同时是出口；过渡两端台必须属于该墙面；不允许同台自环（环由不同台之间的
+回边构成，BFS 支持）。
+
+```bash
+curl -s -X POST $B/api/routes -H 'Content-Type: application/json' \
+-d '{
+  "code": "R1-RED", "name": "红线", "wall_id": 1,
+  "entry_platform_id": 1,
+  "exit_platform_ids": [4],
+  "transitions": [
+    {"code": "t1 A→B", "from_platform_id": 1, "to_platform_id": 2, "hole_ids": [1,2]},
+    {"code": "t2 B→D", "from_platform_id": 2, "to_platform_id": 4, "hole_ids": [3]},
+    {"code": "t3 A→C", "from_platform_id": 1, "to_platform_id": 3, "hole_ids": [4]},
+    {"code": "t4 C→D", "from_platform_id": 3, "to_platform_id": 4, "hole_ids": [5]}
+  ]
+}'
+# -> 201 线路详情，含 versions[0]（version_id、入口/出口、每条过渡的 required_holes）
+
+# 以后修改线路 = 发新版本；老训练单仍固定旧版本
+curl -s -X POST $B/api/routes/1/versions -H 'Content-Type: application/json' \
+-d '{ "entry_platform_id": 1, "exit_platform_ids": [4],
+      "transitions": [ { ... 完整新版本图 ... } ] }'
+
+curl -s $B/api/routes                # 线路列表（含全部版本）
+curl -s $B/api/routes/1              # 单条线路详情
+curl -s $B/api/route-versions/1       # 某版本的完整图（过渡含 hole_ids 与台信息）
+```
+
+### 5.3 岩点安装与检验
+
+初始布点/补点用单孔位安装原语（计划性的多孔位换装请走 5.8 批次闸门）。
+
+```bash
+# 在孔位 2 上安装岩点 HOLD-SHARED-H2（若孔位已有当前安装 -> 409 hole_occupied）
+curl -s -X POST $B/api/holes/2/install -H 'Content-Type: application/json' \
+  -d '{"hold_code":"HOLD-SHARED-H2"}'
+# -> 201 installation 视图（id=2, usable=false, unusable_reason="not_inspected"）
+
+# 对“这次安装”做检验（重装会得到新 installation_id，必须重新检验）
+curl -s -X POST $B/api/installations/2/inspections -H 'Content-Type: application/json' \
+  -d '{"result":"pass","inspector":"质检员 林检","note":"首检合格"}'
+# -> 201 {"inspection":{...},"installation":{...,"usable":true}}
+# result 也可为 "fail"（该安装立即不可用）
+
+curl -s "$B/api/installations?current=1"   # 只看当前安装（带最新检验/活跃故障/usable）
+curl -s $B/api/installations/2             # 安装详情 + 全部检验记录 + 活跃故障
+curl -s -X POST $B/api/installations/2/remove -H 'Content-Type: application/json' -d '{}'
+                                            # 单条拆除登记（紧急/初始化用途）
+```
+
+### 5.4 现场：故障上报与修理复检
+
+故障发现与计划拆装是**不同操作、不同端点、不同日志**。
+
+```bash
+# 现场直接上报某当前安装有缺陷 —— 必须受理，即使它会导致无离场路径
+curl -s -X POST $B/api/faults -H 'Content-Type: application/json' \
+  -d '{"installation_id":3,"reporter":"现场保护员 阿海","note":"H3 松动"}'
+# -> 201 {"fault":{...},"installation":{...},"assistance_orders":[...当前需协助的单...]}
+
+curl -s "$B/api/faults?active=1"          # 活跃故障列表（带 hole_code/hold_code）
+
+# 修理完成登记（故障闭环的第一步）
+curl -s -X POST $B/api/faults/1/resolve -H 'Content-Type: application/json' \
+  -d '{"resolver":"改装员 老吴","note":"紧固螺栓"}'
+
+# 修理后复检必须针对“当前安装”这条记录；pass 后安装才重新 usable
+curl -s -X POST $B/api/installations/3/inspections -H 'Content-Type: application/json' \
+  -d '{"result":"pass","inspector":"林检","note":"修理后复检"}'
+```
+
+> 若修理方式是整件更换，则对新孔位上的**新安装**提交检验即可；旧安装保持拆除记录。
+
+### 5.5 训练员：开训练单
+
+```bash
+# 用线路当前最新版本开单
+curl -s -X POST $B/api/orders -H 'Content-Type: application/json' \
+  -d '{"route_id":1,"climber_code":"CLIMBER-01 小林","trainer":"教练 周野"}'
+
+# 或显式固定某个版本（例如复现/复盘老单）
+curl -s -X POST $B/api/orders -H 'Content-Type: application/json' \
+  -d '{"route_version_id":1,"climber_code":"CLIMBER-02 小夏","trainer":"教练 陈安"}'
+# -> 201 order 详情；当前无可用离场路径时 409 no_exit_path
+```
+
+订单对象关键字段：
+
+```json
+{
+  "order_id": 1, "order_no": "ORD-0001",
+  "climber_code": "…", "trainer": "…", "status": "active|completed|cancelled",
+  "route": {"route_id":1, "route_name":"红线", "version_id":1, "version_no":1, …},
+  "entry_platform": {"platform_id":1,"code":"A",…},
+  "exit_platforms": [{"platform_id":4,"code":"D",…}],
+  "position": {"platform_id":1,"code":"A",…},          // 最后确认位置
+  "possible_positions": [                                // 未回报时两个都可能
+    {"platform_id":1,"code":"A","role":"original","has_exit_path":true,"exit_path":{…}},
+    {"platform_id":2,"code":"B","role":"destination","has_exit_path":true,"exit_path":{…}}
+  ],
+  "failed_transition_ids": [1],                         // 本单已判失败的过渡
+  "pending_instruction": { … } | null,
+  "assistance_required": false,
+  "assistance_reasons": [],
+  "reports": [ … ]
+}
+```
+
+查询：
+
+```bash
+curl -s "$B/api/orders?status=active"   # 默认 active；可选 completed/cancelled/all
+curl -s $B/api/orders/1                 # 单张单完整详情
+curl -s -X POST $B/api/orders/1/cancel -H 'Content-Type: application/json' \
+  -d '{"reason":"体验结束登记取消"}'      # 操作化取消（非正常结单；有未明步骤时拒绝）
+```
+
+### 5.6 训练员：查下一步 + 请领一步
+
+```bash
+curl -s $B/api/orders/1/next
+```
+
+返回从**最后确认位置**出发的所有版本内过渡，每项含：
+
+- `required_holes[]`：每个孔位当前解析到的 `installation_id / hold_code / usable / reason`；
+- `currently_usable`、`failed_for_order`；
+- `claim_safety`：`{safe_to_claim, success_outcome_path, failure_outcome_path}`
+  （服务端按双结果规则预演，路径带台/过渡 code）；
+- `claimable` 与 `block_reason`（`step_pending / assistance_required /
+  transition_failed_for_order / transition_unavailable / claim_unsafe / order_closed`）。
+
+请领（服务端在事务内重新做全部校验，前端的 `claimable` 只作展示）：
+
+```bash
+curl -s -X POST $B/api/orders/1/claims -H 'Content-Type: application/json' \
+  -d '{"transition_id":1}'
+# -> 201 {"instruction": { …稳定指令… }, "order": { …最新单状态… }}
+```
+
+指令（发给现场的稳定命令）：
+
+```json
+{
+  "instruction_id": 1, "instr_no": "INS-0001", "order_id": 1,
+  "transition_id": 1,
+  "from_platform": {"code":"A"}, "to_platform": {"code":"B"},
+  "status": "pending",
+  "holds": [
+    {"ord":0,"hole_id":1,"hole_code":"H1","installation_id":1,"hold_code":"HOLD-R1-T1A"},
+    {"ord":1,"hole_id":2,"hole_code":"H2","installation_id":2,"hold_code":"HOLD-SHARED-H2"}
+  ],
+  "report": null
+}
+```
+
+`holds[].installation_id` 就是这一步实际要用的岩点安装编号；改装闸门会专门保护这些编号。
+
+### 5.7 现场：取指令 / 回报 / 重送
+
+```bash
+# 取指令（重连/重送场景取回同一条稳定指令与已受理原回报）
+curl -s $B/api/instructions/1
+
+# 现场最终确认：已到下一台
+curl -s -X POST $B/api/instructions/1/reports -H 'Content-Type: application/json' \
+  -d '{"result":"arrived","reporter":"阿海","note":"已到 B 台"}'
+
+# 或：仍留在原台（该过渡对本单失败，不可再试；其他单不受影响）
+curl -s -X POST $B/api/instructions/1/reports -H 'Content-Type: application/json' \
+  -d '{"result":"stayed","reporter":"阿海","note":"未走成，仍在 A"}'
+
+# 可选幂等键（同一键重复提交返回原结果）
+#   "idempotency_key":"field-device-uuid-…"
+```
+
+回报响应：`{"duplicated":false,"report":{…},"instruction":{…},"order":{…}}`。
+重复同结果 → `200 duplicated:true`；不同结果 → `409 conflicting_report`。
+
+### 5.8 改装员：计划评估、整批提交、记录查询
+
+批次项格式：
+
+```json
+{
+  "requester": "改装员 老吴",
+  "note": "换 H2/H3",
+  "items": [
+    {"action":"remove","hole_id":2,"installation_id":2},
+    {"action":"install","hole_id":2,"hold_code":"HOLD-NEW-H2"},
+    {"action":"remove","hole_id":3,"installation_id":3},
+    {"action":"install","hole_id":3,"hold_code":"HOLD-NEW-H3"}
+  ]
+}
+```
+
+- `remove`：`installation_id` 可省略（拆除该孔当前安装）；给了就必须与当前安装一致。
+- `install`：必须给 `hold_code`；若同批该孔没有先 remove 干净 → 校验错误。
+- 项按数组顺序生效（同一孔换装请把 remove 放在 install 前）。
+
+**只读评估（管理员判断“现在能不能做”）**：
+
+```bash
+curl -s -X POST $B/api/modifications/evaluate -H 'Content-Type: application/json' \
+  -d @plan.json
+```
+
+返回：
+
+```json
+{
+  "allowed": false,
+  "errors": [],
+  "touched_hole_ids": [2,3],
+  "summary": {"open_orders_checked": 2, "pending_steps_checked": 1},
+  "order_checks": [
+    {"order_no":"ORD-0001","climber_code":"小林","pending_instruction_id":1,
+     "positions":[{"platform_code":"A","role":"original","has_exit_path":true},
+                   {"platform_code":"B","role":"destination","has_exit_path":false}],
+     "blocker_count": 2}
+  ],
+  "affected_orders": [ { "order_no":"ORD-0001", "climber_code":"…", "trainer":"…",
+                          "route":{…}, "blockers":[
+        {"code":"pending_installation_not_guaranteed",
+         "installation_problems":[{"installation_id":2,"hole_id":2,
+                                   "would_be":"listed_installation_removed"}]},
+        {"code":"no_exit_path_after_batch","platform_id":2,"position_role":"destination",…}
+      ], "positions":[…] } ],
+  "pending_instructions": [ {"instr_no":"INS-0001","guaranteed_installations":false,
+                             "installation_problems":[…],"listed_installations":[…]} ],
+  "candidate_platforms": [ {"platform_id":1,"code":"A",…}, {"platform_id":2,"code":"B",…} ],
+  "impacted_transitions": [ {"transition_id":1,"transition_code":"R1-t1 A→B",
+                             "route_name":"红线",…} ]
+}
+```
+
+**正式提交（评估 + 原子应用）**：
+
+```bash
+curl -s -X POST $B/api/modifications -H 'Content-Type: application/json' -d @plan.json
+# 通过 -> 201 批次记录（status=applied，item_records 含拆除目标与新安装 id，
+#          evaluation 存当时闸门报告）
+# 不通过 -> 409 modification_rejected；error.details.modification 是已留档的
+#          rejected 批次（含完整 evaluation），现场状态原样
+```
+
+**查询批次**：
+
+```bash
+curl -s $B/api/modifications            # 全部批次（新→旧，含计划/评估/逐项）
+curl -s $B/api/modifications/1         # 单个批次（拒绝原因可反复查阅）
+```
+
+应用后，新安装处于 `not_inspected`，必须走 5.3 的检验；检验合格前任何过渡都不会
+使用它们（即使批次闸门已放行——闸门本来就把新装算作不可用）。
+
+### 5.9 管理员：协助名单 / 总览 / 操作全序
+
+```bash
+curl -s $B/api/assistance
+# {"count":1,"orders":[ {…order 详情，含 climber_code/trainer/assistance_reasons/possible_positions…} ]}
+# 出故障后“有哪些人需要现场协助”直接看这里。
+
+curl -s $B/api/overview
+# 各表计数 + active_faults + pending_instructions + assistance_order_nos
+
+curl -s "$B/api/ops?limit=200"
+# {"total_seq":54,"operations":[{"seq":1,"op":"wall_created",…}, …]}
+# op 取值：wall_created/platform_added/hole_added/route_created/
+# route_version_created/installation_installed/installation_removed/
+# inspection/fault_reported/fault_resolved/order_created/claim/report/
+# order_cancelled/modification_applied/modification_rejected
+```
+
+---
+
+## 6. 最短完整工作流（可直接复制串联）
+
+```bash
+B=http://127.0.0.1:8000
+# 1) 建墙/台/孔（省略 id 提取时可照 sample.py 的 Client 写法）
+curl -s -X POST $B/api/walls -H 'Content-Type: application/json' -d '{"code":"W","name":"馆"}'
+# 2) 建台、建孔 -> 安装岩点 -> 每件 pass 检验
+# 3) 建两条共享孔位的线路
+# 4) 开单
+O1=$(curl -s -X POST $B/api/orders -H 'Content-Type: application/json' \
+      -d '{"route_id":1,"climber_code":"小林","trainer":"周"}' | python3 -c 'import sys,json;print(json.load(sys.stdin)["order_id"])')
+# 5) 查下一步并请领
+TID=$(curl -s $B/api/orders/$O1/next | python3 -c 'import sys,json;d=json.load(sys.stdin);print(next(t["transition_id"] for t in d["transitions"] if t["claimable"]))')
+INS=$(curl -s -X POST $B/api/orders/$O1/claims -H 'Content-Type: application/json' -d "{\"transition_id\":$TID}" \
+      | python3 -c 'import sys,json;print(json.load(sys.stdin)["instruction"]["instruction_id"])')
+# 6) 管理员评估改装（此刻若 INS 未回报且批次动了指令所列安装 -> allowed:false）
+curl -s -X POST $B/api/modifications/evaluate -H 'Content-Type: application/json' -d @plan.json
+# 7) 现场回报
+curl -s -X POST $B/api/instructions/$INS/reports -H 'Content-Type: application/json' \
+      -d '{"result":"arrived"}'
+# 8) 改装提交 -> 对新安装检验 -> 继续后续步骤直到出口结单
+```
+
+`sample.py` 把上述流程（含延迟、故障、拒绝、重送冲突、重启）全部自动化并打印中文剧情。
+
+---
+
+## 7. 本地样例展示的两个重点
+
+运行 `python3 sample.py` 后，输出按 11 个章节推进：
+
+1. 1 面墙、5 台（A 入口 / B、C 中转 / D、E 出口）、10 孔、10 件已检岩点。
+2. **两条线路共用岩点**：
+   - 红线 R1：`A→B[H1,H2]→D[H3]`，另有备选 `A→C[H4]→D[H5]` 与回环 `C→B[H6]`；
+   - 蓝线 R2：`A→C[H2,H7]→E[H5]`，另有备选 `A→B[H8]→E[H9]` 与 `C→B[H10]`；
+   - **H2 上的同一安装 `I0002` 同时服务 R1-t1 与 R2-t1；H5 的 `I0005` 同时服务
+     R1-t4 与 R2-t2**。
+3. 为小林（ORD-0001/R1）、小夏（ORD-0002/R2）开单。
+4. 管理员评估多孔位批次 M（同批换 H2、H3）：无未决步骤时 `allowed=true`
+   （改装后新点未检，但 O1 走 H4/H5 备选、O2 走 H8/H9 备选）。
+5. O1 请领 R1-t1，指令 `INS-0001` 列出实际安装 `I0001、I0002`。
+6. **回报延迟**：现场未回报期间再评估 M → `allowed=false`，两条阻断：
+   - `pending_installation_not_guaranteed`：指令所列 `I0002` 会被拆除；
+   - `no_exit_path_after_batch`（目的台 B）：B 的唯一出口 t2 依赖被换的 H3。
+   正式提交得到 `409 modification_rejected`（批次 `MOD-0001` 留档），H2 仍是 I0002。
+7. 现场上报 H3 的 I3 缺陷 → `/api/assistance` 立即列出“小林 / 教练 周野”；
+   现场如实回报 `stayed`（重送取回原结果、冲突 `arrived` 被拒）；
+   修理 I3 并对当前安装复检 pass → 协助名单清零。
+8. 延迟解除后 M 重新 `allowed`，提交为 `MOD-0002` 应用；新安装 I0011/I0012
+   `usable=false`；O2 请领 R2-t1 被 `transition_unavailable` 挡住；两件新点复检合格。
+9. O2 经 `R2-t1 → arrived(C)`、`R2-t2 → arrived(E)` 在出口结单 `completed`。
+10. O1 因 t1 已判失败，剩余首步 t3 触发 `claim_unsafe`（若再失败 A 台无离场），
+    教练登记 `cancelled`；其他单不受影响。
+11. 关闭并重启服务（同一 SQLite 文件）：健康检查、订单状态、`INS-0001` 原回报
+    `stayed`、被拒批次 `MOD-0001`、`op_log` 全序均保留。
+
+---
+
+## 8. 并发、事务与“完整先后顺序”
+
+- 服务基于 `ThreadingHTTPServer`，每请求一个 SQLite 连接；数据库启用 **WAL**、
+  `busy_timeout=15s`、外键约束。
+- 所有“读状态 → 业务判断 → 写状态”的操作（请领、回报、故障、检验、安装/拆除、
+  批次提交、开单、取消）都在单个 `BEGIN IMMEDIATE` 写事务中完成；写事务在 SQLite
+  层串行，因此**检查与提交之间不会插入另一个会改变结论的操作**。
+- 批次被拒时，拒绝记录在同一事务中写入并提交后才返回 409；批次应用是一个事务，
+  多个孔位项要么全部生效要么全部回滚。
+- 每次状态变更在同一事务内写一行 `op_log`（`AUTOINCREMENT seq`）。多个并发请求的
+  提交顺序就是 `seq` 的顺序，即系统对外承诺的**线性化全序**；`GET /api/ops` 可审计。
+- 测试 `tests/test_climbgym.py` 覆盖：8 线程并发请领同一步仅 1 个 201 其余
+  `step_pending`；6 线程并发同一回报仅 1 条非重复受理其余取回原结果；
+  10 线程并发开单编号唯一；以及重启持久化与全部闸门分支。
+
+本地模拟不接设备：所谓“现场”由调用方（或 `sample.py` / 测试中的 HTTP 客户端）
+扮演，服务只保证指令、回报、状态与审计的一致性。
+
+---
+
+## 9. 目录结构
+
+```
+/workspace
+├── climbgym/
+│   ├── __init__.py
+│   ├── db.py        # SQLite schema、连接(WAL/busy_timeout)、写事务、op_log
+│   ├── domain.py    # 图/路径、可用性、订单状态机、请领闸门、批次投影与评估、序列化
+│   └── server.py    # stdlib http.server 路由与 JSON API、make_server/main
+├── tests/
+│   └── test_climbgym.py   # 18 个 HTTP 级用例（含并发与重启）
+├── sample.py        # 可运行中文剧情样例（两条线路共用岩点 + 延迟回报改变改装可行性）
+├── data/            # 样例数据库目录（sample.py 默认写 data/sample.db）
+└── README.md        # 本文件
+```
+
+## 10. 约定与边界
+
+- 这是**本地模拟后端**，没有鉴权/多用户/HTTPS；绑定 `127.0.0.1` 即可，需要局域网
+  访问时自行加网关或改 `--host 0.0.0.0`（风险自负）。
+- 不包含真实设备控制、摄像头、消息推送；“指令下发”体现为可查询的稳定指令记录，
+  现场回报由 API 输入。
+- 时间戳使用 SQLite UTC；如需本地时区展示由调用方转换。
+- 无第三方依赖；如运行环境限制写 `/workspace`，用 `--db /tmp/xxx.db` 或
+  `CLIMBGYM_DB` 指定可写路径。
