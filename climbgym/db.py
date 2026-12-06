@@ -236,6 +236,116 @@ CREATE TABLE IF NOT EXISTS op_log (
     detail      TEXT,
     created_at  TEXT NOT NULL DEFAULT (datetime('now'))
 );
+
+-- ===========================================================================
+-- 团体课：班次 / 团体预约 / 联组换班单 / 按名单签到
+-- ===========================================================================
+
+-- 班次：指定一条现有线路版本、教练、UTC 起止时刻与人数上限。
+CREATE TABLE IF NOT EXISTS sessions (
+    id               INTEGER PRIMARY KEY,
+    session_no       TEXT NOT NULL UNIQUE,
+    route_version_id INTEGER NOT NULL REFERENCES route_versions(id),
+    trainer          TEXT NOT NULL,
+    start_at         TEXT NOT NULL,   -- UTC 'YYYY-MM-DD HH:MM:SS'
+    end_at           TEXT NOT NULL,
+    capacity         INTEGER NOT NULL CHECK (capacity > 0),
+    note             TEXT,
+    created_at       TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS ix_sessions_start ON sessions(start_at);
+
+-- 团体预约（整组同进退；status: booked/cancelled/swapped 仅作审计，
+-- 有效预约恒为 status='booked'，换班通过生成新安排承接）。
+CREATE TABLE IF NOT EXISTS appointments (
+    id            INTEGER PRIMARY KEY,
+    appt_no       TEXT NOT NULL UNIQUE,
+    leader_code   TEXT NOT NULL,
+    status        TEXT NOT NULL DEFAULT 'booked'
+                      CHECK (status IN ('booked', 'cancelled', 'swapped')),
+    created_at    TEXT NOT NULL DEFAULT (datetime('now')),
+    cancelled_at  TEXT,
+    cancel_reason TEXT,
+    -- 该预约当前挂在哪张待确认换班单上（NULL = 无）；同一预约至多参加一张。
+    pending_sheet_id INTEGER REFERENCES swap_sheets(id)
+);
+CREATE INDEX IF NOT EXISTS ix_appt_status ON appointments(status);
+
+-- 预约名单：不同成员编号组成；一次预约整组共用名单。
+CREATE TABLE IF NOT EXISTS appointment_members (
+    id             INTEGER PRIMARY KEY,
+    appointment_id INTEGER NOT NULL REFERENCES appointments(id),
+    member_code    TEXT NOT NULL,
+    ord            INTEGER NOT NULL DEFAULT 0,
+    UNIQUE (appointment_id, member_code)
+);
+CREATE INDEX IF NOT EXISTS ix_am_member ON appointment_members(member_code);
+
+-- 正式安排：一个有效预约在某场班次上的一组席位；换班生效即作废旧安排、
+-- 另开新安排（新编号），旧编号永久作废。
+CREATE TABLE IF NOT EXISTS arrangements (
+    id             INTEGER PRIMARY KEY,
+    arr_no         TEXT NOT NULL UNIQUE,
+    appointment_id INTEGER NOT NULL REFERENCES appointments(id),
+    session_id     INTEGER NOT NULL REFERENCES sessions(id),
+    seat_count     INTEGER NOT NULL,
+    status         TEXT NOT NULL DEFAULT 'active'
+                       CHECK (status IN ('active', 'void')),
+    source         TEXT NOT NULL DEFAULT 'booking'
+                       CHECK (source IN ('booking', 'swap')),
+    created_at     TEXT NOT NULL DEFAULT (datetime('now')),
+    voided_at      TEXT,
+    void_reason    TEXT,
+    swap_sheet_id  INTEGER REFERENCES swap_sheets(id)
+);
+CREATE INDEX IF NOT EXISTS ix_arr_session ON arrangements(session_id);
+CREATE INDEX IF NOT EXISTS ix_arr_appt ON arrangements(appointment_id);
+
+-- 联组换班单（status: pending/effective/failed）。
+CREATE TABLE IF NOT EXISTS swap_sheets (
+    id                  INTEGER PRIMARY KEY,
+    sheet_no            TEXT NOT NULL UNIQUE,
+    status              TEXT NOT NULL DEFAULT 'pending'
+                            CHECK (status IN ('pending', 'effective', 'failed')),
+    requested_deadline  TEXT NOT NULL,   -- 馆方给出的截止时刻
+    deadline_at         TEXT NOT NULL,   -- 实际截止（取请求值与所有原班/目标班开课最早者）
+    preferences_json    TEXT NOT NULL,   -- 建单请求（各组偏好，留档）
+    created_at          TEXT NOT NULL DEFAULT (datetime('now')),
+    resolved_at         TEXT,
+    fail_reason         TEXT
+);
+CREATE INDEX IF NOT EXISTS ix_sheet_status ON swap_sheets(status);
+
+-- 换班单条目：入选组一行；target_session_id NULL = 留在原班。
+CREATE TABLE IF NOT EXISTS swap_entries (
+    id                INTEGER PRIMARY KEY,
+    sheet_id          INTEGER NOT NULL REFERENCES swap_sheets(id),
+    appointment_id    INTEGER NOT NULL REFERENCES appointments(id),
+    ord               INTEGER NOT NULL,          -- 登记顺序
+    from_session_id   INTEGER NOT NULL REFERENCES sessions(id),
+    target_session_id INTEGER REFERENCES sessions(id),
+    preference_rank   INTEGER,                   -- 志愿序号（0 起）；留原为 NULL
+    reply             TEXT CHECK (reply IN ('accepted', 'rejected')),
+    replied_at        TEXT,
+    responder         TEXT,
+    reply_note        TEXT,
+    UNIQUE (sheet_id, appointment_id)
+);
+CREATE INDEX IF NOT EXISTS ix_se_appt ON swap_entries(appointment_id);
+CREATE INDEX IF NOT EXISTS ix_se_sheet ON swap_entries(sheet_id);
+
+-- 签到：前台凭正式安排编号为名单中的一名成员开训练单；发出训练单才算成功。
+CREATE TABLE IF NOT EXISTS checkins (
+    id             INTEGER PRIMARY KEY,
+    checkin_no     TEXT NOT NULL UNIQUE,
+    arrangement_id INTEGER NOT NULL REFERENCES arrangements(id),
+    session_id     INTEGER NOT NULL REFERENCES sessions(id),
+    member_code    TEXT NOT NULL,
+    order_id       INTEGER REFERENCES orders(id),  -- 成功时指向已发出的训练单
+    created_at     TEXT NOT NULL DEFAULT (datetime('now')),
+    UNIQUE (arrangement_id, member_code)
+);
+CREATE INDEX IF NOT EXISTS ix_checkin_session ON checkins(session_id);
 """
 
 

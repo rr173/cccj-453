@@ -29,7 +29,11 @@ CLIMBGYM_DB=/tmp/gym.db CLIMBGYM_PORT=8000 python3 -m climbgym.server
 python3 sample.py                 # 默认数据库 /workspace/data/sample.db，每次重建
 python3 sample.py --db /tmp/demo.db
 
-# 运行自动化测试（18 个用例，含并发请领/并发回报/重启）
+# 团体课样例：满班互换 + 联组换班单生命周期 + 按名单签到（默认临时库，跑完即删）
+python3 sample_booking.py
+python3 sample_booking.py --db /tmp/booking.db   # 保留库以便复查
+
+# 运行自动化测试（38 个用例，含并发请领/并发回报/重启/满班互换/并发答复）
 python3 -m unittest discover -s tests -v
 ```
 
@@ -117,6 +121,11 @@ curl http://127.0.0.1:8000/        # 服务与路由索引
 | `instructions` / `instruction_holds` | 稳定指令 / 指令快照的实际安装编号 |
 | `reports` | 每条指令至多一条受理结果；`idempotency_key` 唯一支持重送 |
 | `modifications` / `modification_items` | 改装批次（applied/rejected + 计划/评估 JSON）与逐项记录 |
+| `sessions` | 团体班次（固定线路版本、教练、UTC 起止、容量） |
+| `appointments` / `appointment_members` | 团体预约（booked/cancelled/swapped）与整组成员名单；`pending_sheet_id` 保证一预约至多挂一张待确认单 |
+| `arrangements` | 正式安排（active/void）；换班生效即作废旧号、另开 `source=swap` 新号 |
+| `swap_sheets` / `swap_entries` | 联组换班单（pending/effective/failed、请求/实际截止、偏好留档）与入选组条目（目标班、志愿、答复） |
+| `checkins` | 按名单签到记录；成功时 `order_id` 指向已发出的训练单，`(arrangement,member)` 唯一支持重取 |
 | `op_log` | 全局操作序列，`seq INTEGER PRIMARY KEY AUTOINCREMENT` 即提交全序 |
 
 建表脚本见 `climbgym/db.py`（服务启动时自动 `CREATE TABLE IF NOT EXISTS`）。
@@ -153,6 +162,12 @@ curl http://127.0.0.1:8000/        # 服务与路由索引
 | 409 | `modification_rejected` | 批次闸门未过（details 含完整评估与批次记录） |
 | 409 | `batch_conflict` / `batch_hole_conflict` / `installation_mismatch` | 批次项自相矛盾 |
 | 409 | `integrity_error` | 其他数据库约束冲突 |
+| 400 | `bad_time` / `bad_capacity` / `bad_member` / `duplicate_member` / `bad_leader` / `bad_group` / `bad_preference` / `duplicate_group` / `duplicate_preference` / `too_many_groups` / `too_many_preferences` | 团体课请求体非法 |
+| 404 | `session_not_found` / `appointment_not_found` / `arrangement_not_found` / `swap_sheet_not_found` / `entry_not_found` / `member_not_in_roster` | 团体课资源不存在 |
+| 409 | `session_full` / `session_already_started` / `member_time_conflict` | 容量不足 / 已开课不能约退 / 成员时段重叠 |
+| 409 | `appointment_closed` / `appointment_already_in_swap` / `arrangement_void` | 预约已终结 / 已在待确认单 / 安排编号已作废 |
+| 409 | `deadline_passed` / `swap_deadline_passed` / `swap_sheet_closed` | 换班单建单即截止 / 答复时已截止 / 单据已终结 |
+| 409 | `not_checkin_window` | 不在班次开始后、结束前的签到窗口 |
 
 ---
 
@@ -455,11 +470,141 @@ curl -s $B/api/overview
 
 curl -s "$B/api/ops?limit=200"
 # {"total_seq":54,"operations":[{"seq":1,"op":"wall_created",…}, …]}
-# op 取值：wall_created/platform_added/hole_added/route_created/
+# op 取值：wall_created/platform_added/hole_add/route_created/
 # route_version_created/installation_installed/installation_removed/
 # inspection/fault_reported/fault_resolved/order_created/claim/report/
 # order_cancelled/modification_applied/modification_rejected
+# 团体课新增：session_created/appointment_booked/appointment_cancelled/
+# swap_sheet_created/swap_reply/swap_sheet_effective/swap_sheet_failed/
+# group_swapped/checkin
 ```
+
+### 5.10 团体课：班次 / 团体预约 / 联组换班 / 按名单签到
+
+> 所有时间都是**服务端 UTC** `YYYY-MM-DD HH:MM:SS`（也接受带 `T`/`Z` 的写法）。
+> 团体课复用上面的线路版本与训练单流程，散客开单、岩点改装等原接口完全不变。
+
+#### (1) 馆方登记班次
+
+班次指定一条**现有线路版本**、教练、UTC 起止时刻与人数上限。
+
+```bash
+curl -s -X POST $B/api/sessions -H 'Content-Type: application/json' -d '{
+  "route_version_id": 1, "trainer": "周教",
+  "start_at": "2026-12-13 02:00:00", "end_at": "2026-12-13 03:00:00",
+  "capacity": 8, "note": "周六初级班"
+}'
+# -> 201 session 视图（含 state=upcoming/in_progress/ended 与 seats 占用）
+
+curl -s "$B/api/sessions"                       # 未结束的班次（?include_ended=1 含全部）
+curl -s "$B/api/sessions/1"                      # 单场详情
+curl -s "$B/api/sessions/1/roster"               # 正式名单（active 安排 + 每组名单）
+```
+
+`seats` 字段说明多单并存下的容量口径：
+
+- `firm`：当前 active 安排已确定占用的席位数；
+- `pending_worst_case_add`：其他**待确认换班单**若全部生效，向本场净流入的最大席位数；
+- `available_worst_case`：`capacity - firm - pending_worst_case_add`，
+  即“在每种待确认单结果下都放得下”的剩余席位。
+
+#### (2) 组长用名单整组预约 / 整组退约
+
+名单是一组**互不相同的成员编号**；预约或退约都必须在该班次**开课前整组**办理。
+同一成员可参加**互不重叠**的班次，首尾相接（一场 `end_at` = 另一场 `start_at`）允许。
+
+```bash
+# 预约（leader_code 可省，默认取名单首位）
+curl -s -X POST $B/api/appointments -H 'Content-Type: application/json' -d '{
+  "session_id": 1, "leader_code": "m1", "member_codes": ["m1", "m2", "m3"]
+}'
+# -> 201 appointment 视图，含 active_arrangement（正式安排编号 ARR-xxxx）
+
+curl -s "$B/api/appointments"                          # 全部预约（?status=&session_id= 过滤）
+curl -s "$B/api/appointments/1"                         # 预约状态 + 全部安排（含作废历史）
+
+# 开课前整组退约；若该组正挂在待确认换班单上，整张换班单立即失效
+curl -s -X POST $B/api/appointments/1/cancel -H 'Content-Type: application/json' \
+  -d '{"reason": "教练临时请假"}'
+```
+
+常见拒绝：`session_full`（计入待确认单最坏情况后放不下）、
+`member_time_conflict`（成员在重叠时段已有确定或可能的班次）、
+`session_already_started`（开课之后不能约/退）、`duplicate_member`（名单重复）。
+
+#### (3) 馆方发起联组换班单
+
+给出若干**尚未开课**的正式预约，以及每组按偏好排列的备选班次。备选必须是
+**同一线路**的其他未开课班次（可用不同线路版本）；每组可换到其中一场或留在原班。
+
+```bash
+curl -s -X POST $B/api/swap-sheets -H 'Content-Type: application/json' -d '{
+  "deadline_at": "2026-12-12 12:00:00",
+  "groups": [
+    {"appointment_id": 1, "preferences": [2, 3]},
+    {"appointment_id": 2, "preferences": [1]}
+  ]
+}'
+```
+
+服务端**穷举所有完整安排**并按规则选最优（组别已按预约登记顺序排列）：
+
+1. 能换班的组数最多；
+2. 组数相同时，按登记顺序逐组比较，优先让排在前面的组换班（移动集合字典序）；
+3. 入选组相同时，仍按登记顺序逐组优先满足靠前的志愿（志愿序号字典序）。
+
+容量在**完整安排**上判定：同一张单腾出的席位可承接该单的转入组（满班互换因此可行），
+同时还要叠加其他待确认单的最坏情况净流入；共享成员的组落到重叠班次也会被排除。
+
+- 有组可换 → `201 {"created": true, "sheet": {...}}`，生成**同一张待确认单**，
+  入选组各一条 `entry`（原班、目标班、志愿序号、答复进度）；留原班的组不入单、无需答复。
+- 无组可换 → `200 {"created": false, "reason": "no_swap_feasible", ...}`，
+  直接返回每组每个备选不可行的原因（`different_route`/`same_as_current`/
+  `candidate_already_started`/`member_time_conflict`），**不留待确认单**。
+
+**截止时刻**取馆方给定值与所有入选组原班、目标班开课时刻的最早者；建单时若已截止
+直接 `409 deadline_passed`。
+
+```bash
+curl -s "$B/api/swap-sheets"                  # 全部换班单（?status=pending/effective/failed）
+curl -s "$B/api/swap-sheets/1"                # 单张：entries + progress + effective_status
+```
+
+#### (4) 各组答复
+
+```bash
+curl -s -X POST $B/api/swap-sheets/1/entries/1/reply \
+  -H 'Content-Type: application/json' -d '{"decision": "accepted", "responder": "m1"}'
+# decision = accepted | rejected
+```
+
+- 任一入选组**拒绝、办理退约，或到达截止时刻** → 整张单 `failed`，其他组留在原班；
+- 只有**所有入选组在截止前同意**才一起改班（最后一个同意的响应 `outcome=effective`）；
+- 答复一经受理不可更改：重送（含并发重送、单子已终结后的重送）返回
+  `duplicated:true` 与已受理答复；旧单答复不会作用于后续换班；
+- 同一预约最多参加一张待确认单（再建单 → `409 appointment_already_in_swap`）；
+- 待答复期间**原预约始终有效**。换班生效时旧安排编号置 `void` 并永久作废，
+  即使以后换回原班也不能复用，新安排编号 `source=swap` 承接席位。
+
+#### (5) 前台按名单签到（复用现有训练开单检查）
+
+班次开始后、结束前，凭**正式安排编号**为名单中的一名成员签到。服务按该班次的
+线路版本与教练调用现有训练开单逻辑：**发出训练单才算签到成功**；若开单检查不过
+（如 `no_exit_path`），不写签到、不发单，可稍后再试。
+
+```bash
+curl -s -X POST $B/api/checkins -H 'Content-Type: application/json' -d '{
+  "arrangement_no": "ARR-0003", "member_code": "m1"
+}'
+# -> 201 {"duplicated": false, "checkin": {...CHK-xxxx...}, "order": {...训练单...}}
+
+# 同一成员重复办理已成功的签到 -> 201 duplicated:true，取回同一张训练单
+curl -s "$B/api/checkins?session_id=1"     # 查询；也支持 ?arrangement_id=
+```
+
+拒绝码：`not_checkin_window`（未开课/已结束）、`member_not_in_roster`（不在名单）、
+`arrangement_void`（换班后作废旧号）、`appointment_closed`、以及训练开单自身的
+`no_exit_path` 等。原有散客 `POST /api/orders` 与场地流程保持不变。
 
 ---
 
@@ -535,6 +680,13 @@ curl -s -X POST $B/api/instructions/$INS/reports -H 'Content-Type: application/j
 - 测试 `tests/test_climbgym.py` 覆盖：8 线程并发请领同一步仅 1 个 201 其余
   `step_pending`；6 线程并发同一回报仅 1 条非重复受理其余取回原结果；
   10 线程并发开单编号唯一；以及重启持久化与全部闸门分支。
+- 团体课的预约、退约、建换班单、答复、签到同样在单个 `BEGIN IMMEDIATE`
+  事务内“检查 + 写入”，因此并发预约满班仅 1 个成功、并发答复仅 1 次触发整单生效。
+  每张待确认单的选班是对**完整安排**的确定性穷举（先比换班组数，再比登记顺序，
+  最后比志愿顺序），容量把本单腾出的席位与其他待确认单的最坏情况净流入一并计入。
+- **到期不占位**：每个写事务开头、以及服务启动时都执行 `sweep_expired`，
+  把截止时刻已过的待确认单置 `failed/expired` 并释放全部席位与预约锁定；
+  只读查询用 `effective_status=expired` 实时反映，重启后有效待确认单可继续办理。
 
 本地模拟不接设备：所谓“现场”由调用方（或 `sample.py` / 测试中的 HTTP 客户端）
 扮演，服务只保证指令、回报、状态与审计的一致性。
@@ -549,12 +701,15 @@ curl -s -X POST $B/api/instructions/$INS/reports -H 'Content-Type: application/j
 │   ├── __init__.py
 │   ├── db.py        # SQLite schema、连接(WAL/busy_timeout)、写事务、op_log
 │   ├── domain.py    # 图/路径、可用性、订单状态机、请领闸门、批次投影与评估、序列化
+│   ├── booking.py   # 班次/团体预约/联组换班选班算法与生命周期/按名单签到
 │   └── server.py    # stdlib http.server 路由与 JSON API、make_server/main
 ├── tests/
-│   └── test_climbgym.py   # 18 个 HTTP 级用例（含并发与重启）
-├── sample.py        # 可运行中文剧情样例（两条线路共用岩点 + 延迟回报改变改装可行性）
-├── data/            # 样例数据库目录（sample.py 默认写 data/sample.db）
-└── README.md        # 本文件
+│   ├── test_climbgym.py   # 18 个 HTTP 级用例（岩点/训练单/改装，含并发与重启）
+│   └── test_booking.py    # 20 个 HTTP 级用例（预约/满班互换/截止/签到/并发答复/重启）
+├── sample.py         # 可运行中文剧情样例（两条线路共用岩点 + 延迟回报改变改装可行性）
+├── sample_booking.py # 可运行团体课样例（满班互换、整单失效、按名单签到、重启延续）
+├── data/             # 样例数据库目录（sample.py 默认写 data/sample.db）
+└── README.md         # 本文件
 ```
 
 ## 10. 约定与边界

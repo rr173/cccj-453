@@ -18,7 +18,7 @@ import sys
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from . import domain
+from . import booking, domain
 from .db import connect as db_connect
 from .db import init_db, write_tx
 
@@ -120,7 +120,7 @@ def h_index(conn, m, body, q):
         "service": "climbgym-backend",
         "description": "室内攀岩馆共用岩点改装协调后端（本地模拟，不接设备）",
         "version": "1.0.0",
-        "endpoints": sorted({p for _, p, _ in ROUTE_PATHS}),
+        "endpoints": sorted({p for _, p in ROUTE_PATHS}),
         "docs": "见 README.md《调用说明》",
     }
 
@@ -343,6 +343,90 @@ def h_get_modification(conn, m, body, q):
     return 200, domain.modification_json(conn, mrow)
 
 
+# -- group classes: sessions / appointments / swap sheets / check-in --------
+
+def h_create_session(conn, m, body, q):
+    with write_tx(conn):
+        booking.sweep_expired(conn)
+        return 201, booking.create_session(conn, body)
+
+
+def h_list_sessions(conn, m, body, q):
+    include_ended = q.get("include_ended", "") in ("1", "true", "yes")
+    route_id = int(q["route_id"]) if q.get("route_id") else None
+    return 200, {"sessions": booking.list_sessions(
+        conn, include_ended=include_ended, route_id=route_id)}
+
+
+def h_get_session(conn, m, body, q):
+    return 200, booking.session_json(conn, int(m.group("sid")))
+
+
+def h_session_roster(conn, m, body, q):
+    return 200, booking.session_roster(conn, int(m.group("sid")))
+
+
+def h_book_appointment(conn, m, body, q):
+    with write_tx(conn):
+        booking.sweep_expired(conn)
+        return 201, booking.book_appointment(conn, body)
+
+
+def h_list_appointments(conn, m, body, q):
+    status = q.get("status")
+    session_id = int(q["session_id"]) if q.get("session_id") else None
+    return 200, {"appointments": booking.list_appointments(
+        conn, status=status, session_id=session_id)}
+
+
+def h_get_appointment(conn, m, body, q):
+    return 200, booking.appointment_json(conn, int(m.group("aid")))
+
+
+def h_cancel_appointment(conn, m, body, q):
+    with write_tx(conn):
+        booking.sweep_expired(conn)
+        return 200, booking.cancel_appointment(
+            conn, int(m.group("aid")), body)
+
+
+def h_create_swap_sheet(conn, m, body, q):
+    with write_tx(conn):
+        booking.sweep_expired(conn)
+        result = booking.create_swap_sheet(conn, body)
+        # 无组可换：不建单，200 返回评估结果；正常建单 201。
+        return (201 if result.get("created") else 200), result
+
+
+def h_list_swap_sheets(conn, m, body, q):
+    status = q.get("status")
+    return 200, {"swap_sheets": booking.list_swap_sheets(conn, status=status)}
+
+
+def h_get_swap_sheet(conn, m, body, q):
+    return 200, booking.swap_sheet_json(conn, int(m.group("swid")))
+
+
+def h_swap_reply(conn, m, body, q):
+    with write_tx(conn):
+        booking.sweep_expired(conn)
+        return 200, booking.reply_swap_sheet(
+            conn, int(m.group("swid")), int(m.group("aid")), body)
+
+
+def h_checkin(conn, m, body, q):
+    with write_tx(conn):
+        booking.sweep_expired(conn)
+        return 201, booking.checkin(conn, body)
+
+
+def h_list_checkins(conn, m, body, q):
+    session_id = int(q["session_id"]) if q.get("session_id") else None
+    arrangement_id = int(q["arrangement_id"]) if q.get("arrangement_id") else None
+    return 200, {"checkins": booking.list_checkins(
+        conn, session_id=session_id, arrangement_id=arrangement_id)}
+
+
 # -- admin ------------------------------------------------------------------
 
 def h_assistance(conn, m, body, q):
@@ -391,6 +475,22 @@ def h_overview(conn, m, body, q):
                 "SELECT COUNT(*) FROM modifications WHERE status='applied'"),
             "modifications_rejected": count(
                 "SELECT COUNT(*) FROM modifications WHERE status='rejected'"),
+            "sessions_total": count("SELECT COUNT(*) FROM sessions"),
+            "sessions_upcoming": count(
+                "SELECT COUNT(*) FROM sessions WHERE start_at > datetime('now')"),
+            "appointments_booked": count(
+                "SELECT COUNT(*) FROM appointments WHERE status='booked'"),
+            "appointments_cancelled": count(
+                "SELECT COUNT(*) FROM appointments WHERE status='cancelled'"),
+            "arrangements_active": count(
+                "SELECT COUNT(*) FROM arrangements WHERE status='active'"),
+            "swap_sheets_pending": count(
+                "SELECT COUNT(*) FROM swap_sheets WHERE status='pending'"),
+            "swap_sheets_effective": count(
+                "SELECT COUNT(*) FROM swap_sheets WHERE status='effective'"),
+            "swap_sheets_failed": count(
+                "SELECT COUNT(*) FROM swap_sheets WHERE status='failed'"),
+            "checkins_total": count("SELECT COUNT(*) FROM checkins"),
             "op_log_seq": count("SELECT COALESCE(MAX(seq),0) FROM op_log"),
         },
         "active_faults": active_faults,
@@ -456,13 +556,37 @@ ROUTES = [
     ("GET", r"^/api/assistance$", h_assistance),
     ("GET", r"^/api/overview$", h_overview),
     ("GET", r"^/api/ops$", h_ops),
+
+    # 团体课：班次 / 团体预约 / 联组换班 / 按名单签到
+    ("POST", r"^/api/sessions$", h_create_session),
+    ("GET", r"^/api/sessions$", h_list_sessions),
+    ("GET", r"^/api/sessions/(?P<sid>\d+)$", h_get_session),
+    ("GET", r"^/api/sessions/(?P<sid>\d+)/roster$", h_session_roster),
+
+    ("POST", r"^/api/appointments$", h_book_appointment),
+    ("GET", r"^/api/appointments$", h_list_appointments),
+    ("GET", r"^/api/appointments/(?P<aid>\d+)$", h_get_appointment),
+    ("POST", r"^/api/appointments/(?P<aid>\d+)/cancel$", h_cancel_appointment),
+
+    ("POST", r"^/api/swap-sheets$", h_create_swap_sheet),
+    ("GET", r"^/api/swap-sheets$", h_list_swap_sheets),
+    ("GET", r"^/api/swap-sheets/(?P<swid>\d+)$", h_get_swap_sheet),
+    ("POST", r"^/api/swap-sheets/(?P<swid>\d+)/entries/(?P<aid>\d+)/reply$",
+     h_swap_reply),
+
+    ("POST", r"^/api/checkins$", h_checkin),
+    ("GET", r"^/api/checkins$", h_list_checkins),
 ]
 
 ROUTE_PATHS = [(method, pattern) for method, pattern, _ in ROUTES]
 
 
 def make_server(db_path: str, host: str = "127.0.0.1", port: int = 0) -> ThreadingHTTPServer:
-    init_db(db_path).close()
+    init_conn = init_db(db_path)
+    # 重启后继续处理有效的待确认单：已到期的单立即失效、不再占位。
+    with write_tx(init_conn):
+        booking.sweep_expired(init_conn)
+    init_conn.close()
     handler = type("BoundApiHandler", (ApiHandler,), {"DB_PATH": str(db_path)})
     httpd = ThreadingHTTPServer((host, port), handler)
     httpd.daemon_threads = True
