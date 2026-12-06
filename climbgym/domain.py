@@ -942,6 +942,16 @@ def claim_step(conn, oid: int, transition_id: int) -> dict:
     if o["status"] != "active":
         raise DomainError(409, "order_closed",
                           f"训练单 {o['order_no']} 状态为 {o['status']}，不能请领")
+    # 救援派工存活期间暂停普通请领（派工结束/撤回/自动结束后恢复原规则）。
+    from . import rescue
+    live_dispatch = rescue.live_dispatch_for_order(conn, oid)
+    if live_dispatch is not None:
+        raise DomainError(
+            409, "rescue_dispatch_active",
+            f"训练单 {o['order_no']} 有在途救援派工 {live_dispatch['dispatch_no']}"
+            f"（{live_dispatch['status']}），派工期间暂停普通请领",
+            {"dispatch_no": live_dispatch["dispatch_no"],
+             "status": live_dispatch["status"]})
     if o["pending_instruction_id"]:
         raise DomainError(409, "step_pending",
                           "该单同时只能有一步结果未明，请先回报原指令")
@@ -1073,6 +1083,15 @@ def report_step(conn, iid: int, body: dict) -> dict:
 
     o = conn.execute("SELECT * FROM orders WHERE id=?",
                      (ins["order_id"],)).fetchone()
+
+    # 救援接管后才到达的旧训练回报：与接管核实相符则留存但不改单，
+    # 冲突则拒绝。命中时直接返回救援分支的响应。
+    from . import rescue
+    rescue_late = rescue.maybe_accept_rescue_late_report(
+        conn, iid, ins, o, result, body, key)
+    if rescue_late is not None:
+        return rescue_late
+
     if o["pending_instruction_id"] != iid:
         # 迟到的旧回报：绝不推进当前步骤。
         raise DomainError(
@@ -1112,6 +1131,9 @@ def report_step(conn, iid: int, body: dict) -> dict:
 
     log_op(conn, "report", "report", rid,
            f"instruction={ins['instr_no']} result={result}")
+    # 派工尚未接管时，原回报照常更新训练位置；若确认到达出口结单，
+    # 同一事务内自动结束派工并释放队与全部备选装备。
+    rescue.auto_close_on_exit_report(conn, o["id"], iid)
     o2 = conn.execute("SELECT * FROM orders WHERE id=?", (o["id"],)).fetchone()
     return {"duplicated": False,
             "report": _row(conn, "SELECT * FROM reports WHERE id=?", (rid,)),
@@ -1125,6 +1147,15 @@ def cancel_order(conn, oid: int, body: dict) -> dict:
         raise DomainError(404, "order_not_found", f"训练单 {oid} 不存在")
     if o["status"] != "active":
         raise DomainError(409, "order_closed", "训练单已结束")
+    from . import rescue
+    live_dispatch = rescue.live_dispatch_for_order(conn, oid)
+    if live_dispatch is not None:
+        raise DomainError(
+            409, "rescue_dispatch_active",
+            f"训练单 {o['order_no']} 有在途救援派工 {live_dispatch['dispatch_no']}"
+            f"（{live_dispatch['status']}），派工期间暂停取消训练",
+            {"dispatch_no": live_dispatch["dispatch_no"],
+             "status": live_dispatch["status"]})
     if o["pending_instruction_id"]:
         raise DomainError(409, "step_pending",
                           "仍有未明步骤，请先取得现场回报再取消")

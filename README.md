@@ -1,13 +1,21 @@
 # ClimbGym — 室内攀岩馆共用岩点改装协调后端
 
 用 **Python 3.11 标准库 + SQLite** 实现的本地 HTTP 后端，用数据模拟现场，
-**不连接任何真实设备**。面向三类操作角色和管理员：
+**不连接任何真实设备**。除岩点改装协调与团课/课包外，还把管理员可见的
+“需现场协助”训练单扩展为完整的**救援派工**闭环：登记救援队与按件装备及其
+「落脚台→出口」覆盖范围、逐备选派工与资源独占、救援队接管核实、晚到旧回报
+留存、撤回与两种交回、装备归还与人员去向审计（见 5.12）。面向以下角色：
 
 - **路线员**：登记墙面、落脚台、孔位，定义线路（单向过渡 + 必须孔位 + 入口/出口）。
 - **训练员**：查询某张体验单当前可走的过渡、请领一步、查看单状态。
 - **改装员**：提交多孔位拆装批次；服务在所有未结单仍有离场路径时才整批确认。
 - **现场**：接收稳定指令、回报 `arrived/stayed`、直接上报岩点缺陷、修理后复检。
 - **管理员**：只读评估“一次计划改装现在能不能做”，并查看故障后哪些人需要现场协助。
+- **值班员**：把 `/api/assistance` 里的需协助单办成**救援派工**（指定救援队、
+  为每个可能落脚台配置出口与按件装备备选、查进度与资源占用、接管前撤回）。
+- **救援队**：登记为队伍与按件装备的使用方；只有被派出的队能**确认接管**
+  （确认看到人的台、核实未决步走成/没走成）和**现场交回**（送到方案出口或
+  在接管台原地交还）。
 - **前台**：登记家庭课包批次、为付费班按名单签到（成功即扣一课时）、申请退费。
 - **财务**：查询每批最多还可退多少，主动同步退款并与模拟付款服务台账对账。
 
@@ -31,6 +39,11 @@ CLIMBGYM_DB=/tmp/gym.db CLIMBGYM_PORT=8000 python3 -m climbgym.server
 python3 sample.py                 # 默认数据库 /workspace/data/sample.db，每次重建
 python3 sample.py --db /tmp/demo.db
 
+# 救援派工样例：登记救援队/装备覆盖 → 派工 → 接管核实 → 晚到旧回报留存 →
+# 释放的备选装备派给另一张单 → 交回结单 → 重启延续（默认 data/sample_rescue.db）
+python3 sample_rescue.py
+python3 sample_rescue.py --db /tmp/rescue.db
+
 # 团体课样例：满班互换 + 联组换班单生命周期 + 按名单签到（默认临时库，跑完即删）
 python3 sample_booking.py
 python3 sample_booking.py --db /tmp/booking.db   # 保留库以便复查
@@ -43,9 +56,11 @@ python3 sample_coursepack.py --db /tmp/gym.db --pay-db /tmp/pay.db   # 保留两
 python3 -m climbgym.paysim --db ./paysim.db --port 8100 --settle-ms 600
 python3 -m climbgym.server --db ./climbgym.db --port 8000 --pay-url http://127.0.0.1:8100
 
-# 运行自动化测试（60 个用例，含并发请领/并发回报/重启/满班互换/并发答复/
-# 课包扣课/退款重分配/应答丢失/并发同步）
+# 运行自动化测试（86 个用例，含并发请领/并发回报/重启/满班互换/并发答复/
+# 课包扣课/退款重分配/应答丢失/并发同步，以及 26 个救援派工用例）
 python3 -m unittest discover -s tests -v
+# 只跑救援派工：
+python3 -m unittest tests.test_rescue -v
 ```
 
 启动后：
@@ -121,6 +136,70 @@ curl http://127.0.0.1:8000/        # 服务与路由索引
     （相同退款编号幂等重发）。确认成功永久扣除、确认失败才释放；应答无从确认
     时保持待确认。终态用 `UPDATE ... WHERE status='pending'` 条件结算，并发、
     重试、重启后都只结算一次。
+17. **救援派工对象**：馆方登记**救援队**（队号唯一）与**按件编号的便携装备**
+    （`equip_no` 唯一，每件一行）。每件装备可登记若干「落脚台 `platform_id` →
+    出口 `exit_platform_id`」覆盖组合（`rescue_equipment_covers`）；这份可用范围
+    **独立于**普通线路的 `transitions/transition_holes`，不看岩点可用性。
+18. **派工备选与发号闸门**：值班员只能为 `status=active` 且实时
+    `assistance_required=true` 的训练单派工（否则 `409 order_not_assistance_required`），
+    指定一支已登记救援队，并为**派工当时该单的每一个可能落脚台**各给一个备选：
+    备选平台集合必须与 `assess_order` 的可能位置集合完全一致（`409
+    dispatch_options_mismatch`）；每个备选的出口必须属于该单固定线路版本的出口；
+    起点台本身就是该单出口时安排**原地确认**、`equipment_id=null`（带装备反而
+    拒绝）；其余备选必须指定装备且存在对应的已登记覆盖组合。任一备选不能兑现 →
+    `409 dispatch_plan_unfulfillable` 并带逐条 problems，**不发派工号**。
+    同件装备允许出现在同一派工的多个备选里（占用按件去重）。
+19. **资源独占**：一张训练单、一支队、一件装备同时只能参加一张**尚在使用**
+    （`status IN ('dispatched','active')`）的派工；冲突分别返回
+    `order_already_dispatched` / `team_already_busy` / `equipment_already_busy`
+    （details 带在役派工号）。占用是派工状态的纯推导：`dispatched` 预留全部
+    备选装备；**接管成功后只保留选中备选的装备**，其余备选装备在同一事务提交时
+    立即释放、可派给别的单；终态（`closed/withdrawn/auto_closed`）释放队与
+    全部剩余装备。
+20. **派工生命周期与原训练流程的衔接**：
+    - 派工后原训练指令回报**照常受理**；但普通请领与取消在派工存活期间暂停
+      （`409 rescue_dispatch_active`）。
+    - **接管前**派工为 `dispatched`：原回报照常更新训练位置/失败过渡；救援队
+      接管时只能在订单**当前仍可能的位置**确认（`takeover_position_not_possible`）。
+      若原回报确认人已到该单出口并结单，同一事务内把尚未接管的派工置
+      `auto_closed` 并释放全部资源。值班员接管前可 `withdraw` 撤回
+      （`withdrawn`），训练单的未决指针与原规则完全不变、继续办理。
+    - **接管**只有被派出的队能办（请求体 `team_id/team_no` 必须等于派工队，
+      否则 `403 rescue_team_mismatch`），且必须给 `seen_platform_id`（确认看到
+      人的落脚台）与 `responder`。派工时存在未决指令（快照
+      `source_instruction_id`）时还必须核实该步 `succeeded/failed`：
+      已有原回报则核实结果与回报映射（arrived↔succeeded、stayed↔failed）及
+      位置必须相符（`takeover_verification_conflict/seen_mismatch`）；尚无回报则
+      救援核实即现场结论——`failed` 立即登记 `order_failed_transitions`（恢复
+      训练后该过渡仍不可再试），并清除订单未决指针（已核实旧步骤不再算在途，
+      改装闸门不再把它当未决步骤；普通岩点变化也不会取消派工）。核实结果与
+      看到的台矛盾 → `takeover_verification_mismatch`，整事务回滚。
+    - **接管后**派工为 `active`，人员现场去向由该派工决定。此后才到的旧训练
+      回报若与接管记录相符，仍写入 `reports` 作为原指令回报留存（指令详情/订单
+      报告可查），但**不改动**订单位置或当前/后续训练动作（响应带
+      `rescue_report.matched_takeover=true, order_mutated=false`）；冲突结果
+      `409 conflicting_report` 拒绝、不留存。
+    - **交回**只有被派出的队能办，且是接管后唯一终结方式（接管后撤回 →
+      `409 takeover_cannot_withdraw`；未接管交回 → `handover_before_takeover`）：
+      `outcome=delivered` 表示已交到**接管方案选中备选指定的出口**（可选
+      `platform_id` 校验一致），该台必为订单出口 → 订单 `completed`；
+      `outcome=returned` 表示没有移动、在**接管确认台**交还（`platform_id` 若给
+      必须等于 `takeover_seen_platform_id`），该台是出口同样结单，否则把订单
+      位置更新到该台、保持 `active`，之后按原规则请领/回报继续。两种交回都把
+      派工置 `closed` 并归还队伍与剩余（选中）装备。
+21. **请求号幂等**：派工/接管/撤回/交回都接受 `request_no`（必填），统一进
+    `rescue_requests` 台账（请求号全局唯一，记录 action、派工 id、规范参数
+    JSON 与首次响应）。同号同参原样重送返回 `duplicated:true` 与**原办理结果**
+    （建派工首次 201、重放 200；动作首次/重放均 200）；同号异参、异动作或
+    异派工 → `409 rescue_request_conflict`。上一张派工的请求重放或其训练回报
+    都只作用于本单/本指令，不能释放下一张派工的资源。
+22. **可追溯与并发**：派工详情含逐备选状态（reserved/in_use/released_alternative/
+    returned/… 及预留/释放/归还时间）、接管人与确认台/核实结果、撤回、交回
+    （人在何处、谁接过手）、时间线与 `op_log` 审计行；`GET /api/rescue/resources`
+    给队/单/装备三类实时占用。所有救援写操作在单个 `BEGIN IMMEDIATE` 事务内
+    检查+写入，与既有并发模型一致；救援只读查询走 WAL 一致性读事务，不会读到
+    半次交接；全部状态落 SQLite，重启后可继续办理（样例第 12 章与
+    `tests/test_rescue.py` 覆盖重启/并发）。
 
 ---
 
@@ -152,6 +231,12 @@ curl http://127.0.0.1:8000/        # 服务与路由索引
 | `purchase_batch_members` / `purchase_batch_routes` | 批次适用成员 / 适用线路 |
 | `session_debits` | 扣课回执：付费班每次成功签到一条；`occurred_at` 为服务端首次办成签到时刻；`checkin_id` 唯一 |
 | `refunds` | 退款申请；`request_no` 唯一幂等；`status=pending/success/failed`；在途课时冻结 |
+| `rescue_teams` | 救援队（`team_no` 唯一、队长/队员 JSON/联系方式） |
+| `rescue_equipment` | 按件编号便携装备（`equip_no` 唯一、名称/类型） |
+| `rescue_equipment_covers` | 装备可覆盖的「落脚台→出口」组合；`UNIQUE(equipment_id,platform_id,exit_platform_id)`，与线路过渡图无关 |
+| `rescue_dispatches` | 救援派工单（`DSP-xxxx`、建单请求号唯一、订单/队、`status=dispatched/active/withdrawn/closed/auto_closed`、派工时未决指令快照、选中备选、接管/撤回/交回全部字段与时间戳） |
+| `rescue_dispatch_options` | 派工逐可能台备选（`UNIQUE(dispatch_id,platform_id)`；`equipment_id NULL` = 出口原地确认） |
+| `rescue_requests` | 派工/接管/撤回/交回请求号统一幂等台账（`request_no` 主键、action、规范参数、首次响应 JSON） |
 | `op_log` | 全局操作序列，`seq INTEGER PRIMARY KEY AUTOINCREMENT` 即提交全序 |
 
 建表脚本见 `climbgym/db.py`（服务启动时自动 `CREATE TABLE IF NOT EXISTS`）。
@@ -200,6 +285,18 @@ curl http://127.0.0.1:8000/        # 服务与路由索引
 | 409 | `no_usable_sessions` | 付费班签到时没有可承担本次扣课的课时（整体失败，可再试） |
 | 409 | `refund_exceeds_available` / `refund_not_coverable` | 退款超过该批可退课时 / 退后扣课无法足额承担 |
 | 409 | `refund_request_conflict` | 退款请求号已对应另一笔申请 |
+| 400 | `bad_team` / `bad_equipment` / `bad_cover` / `bad_dispatch_options` / `duplicate_option_platform` / `bad_step_outcome` / `bad_handover_outcome` / `bad_status` | 救援登记/派工/接管/交回请求体非法 |
+| 404 | `rescue_team_not_found` / `rescue_equipment_not_found` / `rescue_dispatch_not_found` / `platform_not_found` | 救援资源或落脚台不存在 |
+| 409 | `rescue_team_exists` / `rescue_equipment_exists` / `rescue_cover_exists` | 队号/装备编号/覆盖组合重复 |
+| 409 | `order_not_assistance_required` | 只能为当前需协助的未结训练单派工 |
+| 409 | `dispatch_options_mismatch` / `dispatch_plan_unfulfillable` | 备选未覆盖全部可能台 / 有备选的出口或装备覆盖不能兑现（details 含 problems） |
+| 409 | `order_already_dispatched` / `team_already_busy` / `equipment_already_busy` | 单/队/装备已在另一张在用派工中 |
+| 409 | `rescue_request_conflict` | 救援请求号同号异参/异动作/异派工 |
+| 409 | `dispatch_already_taken_over` / `dispatch_closed` / `dispatch_not_takeoverable` | 派工状态不允许该操作（重复接管/终态等） |
+| 409 | `takeover_position_not_possible` / `takeover_option_missing` / `takeover_verification_mismatch` / `takeover_verification_conflict` / `takeover_seen_mismatch` / `takeover_position_mismatch` | 接管台不在仍可能位置 / 核实走步与所见或原回报不符 |
+| 409 | `takeover_cannot_withdraw` / `handover_before_takeover` / `handover_platform_mismatch` / `dispatch_without_chosen_option` | 接管后不能撤回 / 未接管不能交回 / 交回地点不符 |
+| 409 | `rescue_dispatch_active` | 派工存活期间普通请领或取消训练暂停 |
+| 403 | `rescue_team_mismatch` | 只有被派出的救援队可以接管或交回 |
 | 503 | `payment_not_configured` | 馆方服务未配置模拟付款服务地址，不能同步退款 |
 
 ---
@@ -512,6 +609,10 @@ curl -s "$B/api/ops?limit=200"
 # group_swapped/checkin
 # 家庭课包新增：family_created/batch_registered/session_debited/
 # refund_requested/refund_success/refund_failed
+# 救援派工新增：rescue_team_registered/rescue_equipment_registered/
+# rescue_cover_added/rescue_dispatch_created/rescue_takeover/
+# rescue_withdrawn/rescue_handover/rescue_dispatch_auto_closed
+# （晚于接管的相符旧回报仍写 op=report，detail 标注 rescue_late_matched）
 ```
 
 ### 5.10 团体课：班次 / 团体预约 / 联组换班 / 按名单签到
@@ -756,6 +857,252 @@ python3 -m climbgym.server --db ./climbgym.db --pay-url http://127.0.0.1:8100
 冻结；付款服务台账里该笔已是终态且只有一条记录；财务再次 `sync`（相同退款
 编号重发，付款服务不会重复处理）-> 取回终态，馆方与台账逐笔对上。
 
+### 5.12 救援派工：救援队 / 按件装备 / 派工 / 接管 / 撤回 / 交回
+
+> 值班员已经能从 `GET /api/assistance` 看到需协助的未结训练单（响应里带
+> `rescue_dispatch` 标注是否已派工）。本节把这类待办办成救援派工：派一队人、
+> 留好装备，由被派出的救援队确认接管与交回，全过程落 SQLite、可重启续办、
+> 可审计。仍是本地数据模拟，不连接任何现场设备。
+
+**状态机**（`rescue_dispatches.status`）：
+
+```
+                 接管 takeover(仅被派出队, 核实起点)
+   dispatched ───────────────────────────────► active
+      │                                          │
+      │ 撤回 withdraw（仅接管前）                  │ 交回 handover（唯一终结）
+      ▼                                          ▼
+  withdrawn（终态，资源全释放）                closed（终态，队与剩余装备归还）
+      ▲
+      │ 接管前原回报确认人已到出口（系统自动）
+   auto_closed（终态，资源全释放）
+```
+
+资源占用是状态的纯推导：`dispatched` 占用派工内**全部**备选的队/单/装备；
+`active` 只占用选中备选的装备与整支队；三个终态不占任何资源。
+
+#### (1) 馆方登记救援队
+
+```bash
+curl -s -X POST $B/api/rescue/teams -H 'Content-Type: application/json' -d '{
+  "team_no": "RT-01", "name": "山鹰救援队", "leader": "高峰",
+  "members": ["高峰", "林溪", "阿力"], "contact": "138-0000-0001"}'
+# -> 201 {"id":1,"team_no":"RT-01",...,"members":[...],"current_dispatch":null}
+# 重号 -> 409 rescue_team_exists
+curl -s $B/api/rescue/teams        # 队列表，每项带 current_dispatch（在役派工或 null）
+```
+
+#### (2) 登记按件编号便携装备及其「落脚台→出口」覆盖范围
+
+```bash
+# 登记一件装备时可一并给 covers（覆盖组合独立于普通线路过渡，不校验岩点）
+curl -s -X POST $B/api/rescue/equipment -H 'Content-Type: application/json' -d '{
+  "equip_no": "EQ-002", "name": "折叠担架", "kind": "stretcher",
+  "covers": [{"platform_id": 2, "exit_platform_id": 5, "note": "B 台转运到 D 出口"}]}'
+# -> 201 装备视图（含 covers[]、current_hold、assignment_history[]）
+# 之后追加覆盖组合：
+curl -s -X POST $B/api/rescue/equipment/2/covers -H 'Content-Type: application/json' \
+  -d '{"platform_id":3,"exit_platform_id":5}'
+# 同一 (装备, 台, 出口) 重复 -> 409 rescue_cover_exists；台==出口 -> 400 bad_cover
+
+curl -s $B/api/rescue/equipment                       # 全部装备（含 covers/current_hold）
+curl -s $B/api/rescue/equipment/2                    # 单件详情 + 历次派工履历
+# assignment_history 每项：dispatch_no、platform/exit_platform、state、
+# reserved_at / released_at / returned_at —— 装备何时被谁占用、何时归还可查
+```
+
+装备备选生命周期 `state`：`reserved`（已派未接管，全部备选预留）→
+`in_use`（接管选中、现场方案保留）→ `returned`（交回归还）；未选中的备选在
+接管时变 `released_alternative`（`released_at=接管时刻`，立即能派给别的单）；
+派工被撤回/自动结束则为 `released_with_dispatch` /
+`released_order_reached_exit`。
+
+#### (3) 值班员派工（请求号幂等；所有备选都兑现才发 DSP 号）
+
+先从订单详情/协助名单拿到派工当时的可能落脚台
+（`GET /api/orders/{oid}` 的 `possible_positions`；有未决指令时是
+`{原台, 目的台}` 两个）。然后**每个可能台给一个备选**：
+
+```bash
+# request_no 必填（幂等键）；team_id 也可换成 "team_no":"RT-01"
+curl -s -X POST $B/api/rescue/dispatches -H 'Content-Type: application/json' -d '{
+  "request_no": "REQ-DSP-01",
+  "order_id": 1,
+  "team_id": 1,
+  "requested_by": "值班员 小周",
+  "note": "H2 故障，B 台可能被困",
+  "options": [
+    {"platform_id": 1, "exit_platform_id": 5, "equipment_id": 1},
+    {"platform_id": 2, "exit_platform_id": 5, "equipment_id": 2}
+  ]}'
+# -> 201 {"duplicated":false,"dispatch":{
+#      "dispatch_id":1,"dispatch_no":"DSP-0001","status":"dispatched",
+#      "order":{...订单摘要...},"team":{...},
+#      "source_instruction":{"instr_no":"INS-0001",...},
+#      "options":[{"option_id":1,"platform":{"code":"A"},
+#                  "exit_platform":{"code":"D"},
+#                  "equipment":{"equip_no":"EQ-001"},"chosen":false,
+#                  "lifecycle":{"state":"reserved",...}}, ...],
+#      "takeover":null,"withdraw":null,"handover":null,
+#      "timeline":[{"event":"created","at":"...","by":"值班员 小周"}],
+#      "audit_ops":[{"seq":61,"op":"rescue_dispatch_created",...}]}}
+# 同 request_no 同参重送 -> 200 {"duplicated":true,"dispatch":<同一 DSP-0001 原结果>}
+```
+
+规则要点：
+
+- 备选 `platform_id` 集合必须**恰好等于**当前可能位置集合，否则
+  `409 dispatch_options_mismatch`（details 给两边 id 与角色）；重复台 →
+  `400 duplicate_option_platform`。
+- `exit_platform_id` 必须是该单固定线路版本的出口；`platform_id==exit_platform_id`
+  时该候选是**原地确认**，`equipment_id` 必须为 `null`；其余备选必须带装备且
+  存在 `(equipment_id, platform_id, exit_platform_id)` 覆盖登记。
+  任一不满足 → `409 dispatch_plan_unfulfillable`，`details.problems[]`
+  逐条给出 `exit_not_in_order_version / inplace_option_with_equipment /
+  equipment_required / equipment_cover_not_registered`，**不写任何派工**。
+- 资源独占：订单已有在用派工 → `order_already_dispatched`；队在役 →
+  `team_already_busy`；任一装备被别的在用派工占用 → `equipment_already_busy`
+  （details 带 `dispatch_no`）。同件装备在本派工多个备选重复出现合法，占用去重。
+- 同 `request_no` 同参重送 → `200 {"duplicated":true,"dispatch":<原结果>}`；
+  同号异参（含换队/换备选）或把同一请求号用于接管/撤回/交回 →
+  `409 rescue_request_conflict`。
+
+查询进度与占用：
+
+```bash
+curl -s "$B/api/rescue/dispatches"                      # 全部（新→旧）
+curl -s "$B/api/rescue/dispatches?status=active"        # dispatched/active/withdrawn/closed/auto_closed/all
+curl -s "$B/api/rescue/dispatches?order_id=1&team_id=1"
+curl -s $B/api/rescue/dispatches/1                      # 单张详情（timeline + audit_ops）
+curl -s $B/api/rescue/resources
+# {"summary":{...计数...},"occupied_teams":[...],"occupied_orders":[...],
+#  "occupied_equipment":[{"equipment_id":2,"equip_no":"EQ-002","holds":[
+#     {"dispatch_no":"DSP-0001","role":"reserved_alternative",
+#      "platform":{code:B},"exit_platform":{code:D}}]}]}
+```
+
+#### (4) 被派出的救援队确认接管（核实人的台与未决步）
+
+```bash
+# team_id 必须等于派工指定的队（或用 team_no），否则 403 rescue_team_mismatch；
+# seen_platform_id 是接管时确认看到人的落脚台，须为订单当前仍可能的位置；
+# 派工时存在未决指令时 step_outcome 必填：succeeded（走成，应在目的台）
+# 或 failed（没走成，应在原台）；派工无未决指令时不传该字段。
+curl -s -X POST $B/api/rescue/dispatches/1/takeover \
+  -H 'Content-Type: application/json' -d '{
+  "request_no": "REQ-TKO-01",
+  "team_id": 1,
+  "responder": "高峰",
+  "seen_platform_id": 1,
+  "step_outcome": "failed"}'
+# -> 200 {"duplicated":false,"dispatch":{"status":"active",
+#    "chosen_option_id":1,
+#    "takeover":{"at":"...","responder":"高峰",
+#                "seen_platform":{"code":"A"},"verified_result":"failed"},
+#    "options":[... A 方案 chosen=true lifecycle=in_use;
+#             B 备选 lifecycle=released_alternative released_at=接管时刻 ...]}}
+```
+
+- 派工时**没有**未决指令：不传 `step_outcome`，且 `seen_platform_id` 必须等于
+  订单最后确认位置。
+- 派工时**有**未决指令：
+  - 接管前已有原回报：`step_outcome` 必须与回报一致
+    （`arrived→succeeded`、`stayed→failed`），且 seen 台等于指令目的/原台，
+    否则 `takeover_verification_conflict` / `takeover_seen_mismatch`；
+  - 尚无原回报：核实结果与 seen 台必须自洽（`succeeded`↔目的台、`failed`↔原台），
+    否则 `takeover_verification_mismatch`（事务回滚，派工仍 dispatched）。
+    `failed` 会在同一事务登记该单的失败过渡（之后恢复普通训练也不能再试），
+    并清除订单未决指针。
+- 接管成功后未选中备选的装备立即释放（可立刻被新派工使用，见样例第 8 章
+  EQ-002→DSP-0003）；队与选中装备继续被本派工占用。
+- 接管请求号同样幂等：重送取回首次接管响应；对已 active 的派工用**新**请求号
+  再接管 → `409 dispatch_already_taken_over`。
+
+#### (5) 接管前撤回（值班员）
+
+```bash
+curl -s -X POST $B/api/rescue/dispatches/1/withdraw \
+  -H 'Content-Type: application/json' \
+  -d '{"request_no":"REQ-WD-01","operator":"值班员 小周","reason":"选手已自行回到 A"}'
+# -> 200 {"dispatch":{status:"withdrawn", withdraw:{...}}}；队与全部装备释放
+```
+
+撤回只允许 `dispatched`：已接管 → `409 takeover_cannot_withdraw`（接管后只能
+交回）；已终态 → `409 dispatch_closed`。撤回后订单的未决指令/失败记录原样保留，
+原回报、请领、取消全部按第 5.5–5.7 节原规则办理。
+
+#### (6) 现场交回（被派出的队；两种结果）
+
+```bash
+# ① 已把人交到接管方案指定的出口（选中备选的 exit_platform）
+curl -s -X POST $B/api/rescue/dispatches/2/handover \
+  -H 'Content-Type: application/json' -d '{
+  "request_no":"REQ-HO-02","team_id":2,"responder":"沈冰",
+  "outcome":"delivered","note":"担架转运到 D 出口"}'
+# -> 200 {"dispatch":{status:"closed",handover:{outcome:delivered,platform:{code:D}}},
+#         "order":{status:"completed",position:{code:D},...}}
+
+# ② 没有移动，在接管时确认的落脚台交还给训练员
+curl -s -X POST $B/api/rescue/dispatches/1/handover \
+  -H 'Content-Type: application/json' -d '{
+  "request_no":"REQ-HO-01","team_id":1,"responder":"高峰",
+  "outcome":"returned","platform_id":1,"note":"在 A 台交还"}'
+# -> 200 {"dispatch":{status:"closed",...},"order":{status:"active",position:{code:A}}}
+```
+
+- `delivered`：交回地点强制为选中备选的方案出口（给 `platform_id` 必须一致，
+  否则 `handover_platform_mismatch`）；该台是订单版本出口 → 订单
+  `completed`、写 `completed_at`。
+- `returned`：交回台默认/必须等于接管确认台；该台恰为出口时同样结单，否则订单
+  位置更新到该台、保持 `active`，训练从该台按原规则继续（已失败过渡仍不可重试，
+  请领双结果闸门照常生效）。
+- 非派出队交回 → `403 rescue_team_mismatch`；未接管先交回 →
+  `409 handover_before_takeover`；终态再交回 → `409 dispatch_closed`。
+- 两种交回都在同一事务内置派工 `closed`、归还队伍与选中装备，并更新订单；
+  交回请求号重送取回原结果。
+
+#### (7) 接管后迟到的旧训练回报（与救援记录的衔接）
+
+接管时若旧指令尚无回报，救援核实已固化起点；之后原训练终端才送达回报时，
+仍走 `POST /api/instructions/{iid}/reports`：
+
+- 结果与接管核实相符（如接管核实 `failed`，迟到 `stayed`）→ `200`，响应额外带
+  `"rescue_report":{"matched_takeover":true,"order_mutated":false}` 与
+  `rescue_dispatch`；`reports` 行照常写入、指令变 `reported`（`GET
+  /api/instructions/{iid}` 可查原回报），但订单位置/未决指针/当前动作不被改动；
+- 结果不符 → `409 conflicting_report`，回报不留存；
+- 若接管前回报已到，则按 5.7 既有重送/冲突规则处理，接管校验保证两者一致。
+- 派工**尚未接管**时收到的回报完全走原状态机；若 `arrived` 到出口，服务在同一
+  事务里把派工置 `auto_closed` 并释放资源（可在派工详情 timeline 看到
+  `auto_closed` 事件）。
+
+#### (8) 可复跑本地样例
+
+`python3 sample_rescue.py`（默认重建 `data/sample_rescue.db`，也可
+`--db /tmp/rescue.db`）在后台起真实 HTTP 服务并打印 12 章中文剧情，关键断言
+全部通过才退出 0。它专门演示题目要求的一幕：
+
+1. O1（小林，`ORD-0001`）有未决指令 INS-0001（可能台 A/B）且 H2 故障 →
+   需协助；派工 **DSP-0001**（RT-01），A 备选 `EQ-001→D`、B 备选
+   `EQ-002→D`；
+2. RT-01 接管确认人在 **A**、核实 t1 **没走成** → 只保留 EQ-001，**EQ-002
+   被释放**；
+3. 旧训练回报 `stayed` **晚于接管**到达 → 与接管记录相符，作为 INS-0001 原
+   回报留存（`GET /api/instructions/1` 可见），订单位置不变、冲突
+   `arrived` 被拒；
+4. 已释放的 **EQ-002** 连同 EQ-003 派给 O2（小夏）的 **DSP-0003**（RT-02），
+   `GET /api/rescue/resources` 可核对占用先后；
+5. DSP-0001 在 A 台原地交回 → O1 恢复训练，t1 被永久禁用，经 t3→t4 到 D
+   结单；DSP-0003 接管 B（核实走成）选中 EQ-002，交回 `delivered` 到 D →
+   O2 结单、EQ-002 归还；装备履历显示
+   `DSP-0001 released_alternative → DSP-0003 returned`；
+6. 另含 O3 派工 DSP-0002 接管前撤回并按原规则完成、请求号重放/同号异参、
+   越权队 403、重启后三张派工与台账/履历全部延续。
+
+自动化覆盖见 `tests/test_rescue.py`（26 个 HTTP 级用例，含 8 线程同请求号
+并发派工只发一个号、8 线程不同请求号同单只有一个成功、6 线程并发同一接管
+请求只一次状态转换、重启续办、改装闸门在接管前后的衔接与资源隔离）。
+
 ---
 
 ## 6. 最短完整工作流（可直接复制串联）
@@ -843,6 +1190,16 @@ curl -s -X POST $B/api/instructions/$INS/reports -H 'Content-Type: application/j
   应答落库用条件更新结算，因此等待付款服务期间其他请求照常办理，且并发
   同步/重试/重启不会多退或多放课时。模拟付款服务自身也是
   `BEGIN IMMEDIATE` + 退款编号唯一约束，保证同号只处理一次。
+- **救援派工**：登记、派工、接管、撤回、交回与“晚到旧回报”衔接全部在单个
+  `BEGIN IMMEDIATE` 事务内完成检查+写入；资源占用（单/队/装备）由派工状态与
+  选中备选在同一事务内推导，因此“接管释放备选装备”和“另一张派工占用该装备”
+  的并发先后就是两个写事务的提交顺序，可由 `op_log.seq` 解释（并发测试验证
+  同请求号 8 线程只发一个派工号、不同请求号同单只有一个成功、同接管请求
+  6 线程只一次状态转换）。四类动作的 `request_no` 台账与派工行唯一约束双重
+  保证幂等；救援只读查询（派工详情/资源总览/装备履历）在显式 WAL 一致性读
+  事务中组装，交接（交回同时改派工与订单）对读者只呈现提交前或提交后的完整
+  状态，读不到半次交接。所有救援表随 `CREATE TABLE IF NOT EXISTS` 建在现有
+  SQLite 库上，重启后派工状态机、请求台账与装备履历继续可查可办。
 
 本地模拟不接设备：所谓“现场”由调用方（或 `sample.py` / 测试中的 HTTP 客户端）
 扮演，服务只保证指令、回报、状态与审计的一致性。
@@ -855,8 +1212,10 @@ curl -s -X POST $B/api/instructions/$INS/reports -H 'Content-Type: application/j
 /workspace
 ├── climbgym/
 │   ├── __init__.py
-│   ├── db.py        # SQLite schema、连接(WAL/busy_timeout)、写事务、op_log
+│   ├── db.py        # SQLite schema、连接(WAL/busy_timeout)、写事务/一致性读事务、op_log
 │   ├── domain.py    # 图/路径、可用性、订单状态机、请领闸门、批次投影与评估、序列化
+│   ├── rescue.py    # 救援派工：队/装备/覆盖登记、派工备选与独占、接管核实、撤回、交回、
+│   │                #   请求号幂等台账、资源占用推导、晚到旧回报衔接、派工/装备履历序列化
 │   ├── booking.py   # 班次/团体预约/联组换班选班算法与生命周期/按名单签到（含付费班扣课入口）
 │   ├── coursepack.py # 家庭课包：批次登记、扣课承担匹配、退款受理与付款服务同步
 │   ├── paysim.py    # 独立本地模拟付款服务（单独进程/库，幂等退款，不接真实支付）
@@ -864,11 +1223,14 @@ curl -s -X POST $B/api/instructions/$INS/reports -H 'Content-Type: application/j
 ├── tests/
 │   ├── test_climbgym.py   # 18 个 HTTP 级用例（岩点/训练单/改装，含并发与重启）
 │   ├── test_booking.py    # 20 个 HTTP 级用例（预约/满班互换/截止/签到/并发答复/重启）
-│   └── test_coursepack.py # 21 个 HTTP 级用例（课包/扣课/退款规则/应答丢失/并发同步）
+│   ├── test_coursepack.py # 21 个 HTTP 级用例（课包/扣课/退款规则/应答丢失/并发同步）
+│   └── test_rescue.py     # 26 个 HTTP 级用例（登记/派工闸门/独占/接管核实/晚到回报/
+│                          #   装备复用/撤回/交回/请求号幂等/并发/重启/改装闸门衔接/资源隔离）
 ├── sample.py           # 可运行中文剧情样例（两条线路共用岩点 + 延迟回报改变改装可行性）
 ├── sample_booking.py   # 可运行团体课样例（满班互换、整单失效、按名单签到、重启延续）
 ├── sample_coursepack.py # 可运行课包样例（签到扣课、退款同步、应答丢失后对账）
-├── data/               # 样例数据库目录（sample.py 默认写 data/sample.db）
+├── sample_rescue.py    # 可运行救援派工样例（晚到接管后旧回报留存 + 释放装备派给另一张单）
+├── data/               # 样例数据库目录（sample.py / sample_rescue.py 默认写这里）
 └── README.md           # 本文件
 ```
 

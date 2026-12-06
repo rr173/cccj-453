@@ -425,6 +425,127 @@ CREATE TABLE IF NOT EXISTS refunds (
 );
 CREATE INDEX IF NOT EXISTS ix_refund_batch ON refunds(batch_id);
 CREATE INDEX IF NOT EXISTS ix_refund_family ON refunds(family_id);
+
+-- ===========================================================================
+-- 救援派工：救援队 / 按件编号便携装备 / 装备可覆盖的「落脚台→出口」组合 /
+-- 派工单与逐台备选 / 四类动作的请求号幂等台账
+-- 装备可用范围独立于普通线路过渡图（rescue_equipment_covers 直接引用落脚台）。
+-- ===========================================================================
+
+-- 馆方登记的救援队
+CREATE TABLE IF NOT EXISTS rescue_teams (
+    id          INTEGER PRIMARY KEY,
+    team_no     TEXT NOT NULL UNIQUE,              -- 队号，如 RT-01
+    name        TEXT NOT NULL,
+    leader      TEXT,                              -- 队长
+    members_json TEXT,                             -- 队员编号/姓名数组（JSON）
+    contact     TEXT,
+    active      INTEGER NOT NULL DEFAULT 1,
+    created_at  TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+-- 按件编号的便携装备（每件一行；占用关系由派工备选推导）
+CREATE TABLE IF NOT EXISTS rescue_equipment (
+    id          INTEGER PRIMARY KEY,
+    equip_no    TEXT NOT NULL UNIQUE,              -- 单件编号，如 EQ-001
+    name        TEXT NOT NULL,
+    kind        TEXT,                              -- 类型：绳组/担架/急救包…
+    note        TEXT,
+    created_at  TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+-- 一件装备可用于若干「落脚台 platform -> 该单出口 exit」组合。
+-- 这张表与 routes/transitions 完全独立：救援方案不经过普通攀岩过渡。
+CREATE TABLE IF NOT EXISTS rescue_equipment_covers (
+    id                INTEGER PRIMARY KEY,
+    equipment_id      INTEGER NOT NULL REFERENCES rescue_equipment(id),
+    platform_id       INTEGER NOT NULL REFERENCES platforms(id),
+    exit_platform_id  INTEGER NOT NULL REFERENCES platforms(id),
+    note              TEXT,
+    created_at        TEXT NOT NULL DEFAULT (datetime('now')),
+    UNIQUE (equipment_id, platform_id, exit_platform_id),
+    CHECK (platform_id <> exit_platform_id)
+);
+CREATE INDEX IF NOT EXISTS ix_rec_cover_eq ON rescue_equipment_covers(equipment_id);
+CREATE INDEX IF NOT EXISTS ix_rec_cover_pair
+    ON rescue_equipment_covers(platform_id, exit_platform_id);
+
+-- 救援派工单。
+-- status 生命周期：
+--   dispatched 已派工、尚未接管（全部备选装备与队、单都占位）
+--   active     救援队已接管（只保留选中备选的装备；其余备选装备即时释放）
+--   withdrawn   接管前值班员撤回（终态，全部资源释放，训练单按原规则继续）
+--   closed      现场交回完成（终态，剩余装备与队伍归还）
+--   auto_closed 接管前原回报确认人已到出口，派工自动结束（终态，资源释放）
+CREATE TABLE IF NOT EXISTS rescue_dispatches (
+    id                          INTEGER PRIMARY KEY,
+    dispatch_no                 TEXT NOT NULL UNIQUE,  -- DSP-0001
+    request_no                  TEXT NOT NULL UNIQUE,  -- 建派工请求号
+    order_id                    INTEGER NOT NULL REFERENCES orders(id),
+    team_id                     INTEGER NOT NULL REFERENCES rescue_teams(id),
+    status                      TEXT NOT NULL DEFAULT 'dispatched'
+                                CHECK (status IN
+                                    ('dispatched','active','withdrawn','closed','auto_closed')),
+    source_instruction_id       INTEGER REFERENCES instructions(id), -- 派工时该单未决指令快照
+    requested_by                TEXT,
+    note                        TEXT,
+    request_json                TEXT NOT NULL,         -- 建单原始请求（同号异参比对）
+    chosen_option_id            INTEGER,                -- 接管时选中的备选（rescue_dispatch_options.id）
+    created_at                  TEXT NOT NULL DEFAULT (datetime('now')),
+    -- 接管
+    taken_over_at               TEXT,
+    takeover_request_no         TEXT,
+    takeover_responder          TEXT,
+    takeover_team_id            INTEGER REFERENCES rescue_teams(id),
+    takeover_seen_platform_id   INTEGER REFERENCES platforms(id),  -- 接管时确认看到人的落脚台
+    verified_result             TEXT CHECK (verified_result IN ('succeeded','failed')),
+    verified_instruction_id     INTEGER REFERENCES instructions(id),
+    -- 撤回（仅接管前）
+    withdrawn_at                TEXT,
+    withdraw_request_no         TEXT,
+    withdrawn_by                TEXT,
+    withdraw_reason             TEXT,
+    -- 交回（接管后唯一终结方式）
+    handover_at                 TEXT,
+    handover_request_no         TEXT,
+    handover_responder          TEXT,
+    handover_outcome            TEXT CHECK (handover_outcome IN ('delivered','returned')),
+    handover_platform_id        INTEGER REFERENCES platforms(id),
+    handover_note               TEXT,
+    -- 终态
+    closed_at                   TEXT,
+    end_reason                  TEXT
+);
+CREATE INDEX IF NOT EXISTS ix_rd_order ON rescue_dispatches(order_id);
+CREATE INDEX IF NOT EXISTS ix_rd_team ON rescue_dispatches(team_id);
+CREATE INDEX IF NOT EXISTS ix_rd_status ON rescue_dispatches(status);
+CREATE INDEX IF NOT EXISTS ix_rd_source_instr ON rescue_dispatches(verified_instruction_id);
+
+-- 派工备选：派工时该单每个可能落脚台一行（UNIQUE(dispatch,platform)）。
+-- equipment_id 为 NULL 表示该候选台本身就是出口，安排原地确认、不用装备。
+CREATE TABLE IF NOT EXISTS rescue_dispatch_options (
+    id                INTEGER PRIMARY KEY,
+    dispatch_id       INTEGER NOT NULL REFERENCES rescue_dispatches(id) ON DELETE CASCADE,
+    ord               INTEGER NOT NULL DEFAULT 0,
+    platform_id       INTEGER NOT NULL REFERENCES platforms(id),
+    exit_platform_id  INTEGER NOT NULL REFERENCES platforms(id),
+    equipment_id      INTEGER REFERENCES rescue_equipment(id),
+    UNIQUE (dispatch_id, platform_id)
+);
+CREATE INDEX IF NOT EXISTS ix_rdo_dispatch ON rescue_dispatch_options(dispatch_id);
+CREATE INDEX IF NOT EXISTS ix_rdo_equipment ON rescue_dispatch_options(equipment_id);
+
+-- 派工/接管/撤回/交回请求号统一幂等台账：请求号全局唯一，
+-- 同号同参原样重送取回原办理结果；同号异参 409 拒绝。
+CREATE TABLE IF NOT EXISTS rescue_requests (
+    request_no      TEXT PRIMARY KEY,
+    action          TEXT NOT NULL CHECK (action IN
+                        ('dispatch','takeover','withdraw','handover')),
+    dispatch_id     INTEGER REFERENCES rescue_dispatches(id),
+    canonical_json  TEXT NOT NULL,
+    response_json   TEXT NOT NULL,
+    created_at      TEXT NOT NULL DEFAULT (datetime('now'))
+);
 """
 
 
@@ -460,6 +581,18 @@ def _migrate(conn: sqlite3.Connection) -> None:
 def write_tx(conn: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
     """Serialize read-check-write blocks with BEGIN IMMEDIATE."""
     conn.execute("BEGIN IMMEDIATE")
+    try:
+        yield conn
+        conn.execute("COMMIT")
+    except Exception:
+        conn.execute("ROLLBACK")
+        raise
+
+
+@contextmanager
+def read_tx(conn: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
+    """Consistent multi-statement read snapshot (WAL) for detail queries."""
+    conn.execute("BEGIN")
     try:
         yield conn
         conn.execute("COMMIT")

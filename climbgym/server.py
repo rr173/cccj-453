@@ -18,9 +18,9 @@ import sys
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from . import booking, coursepack, domain
+from . import booking, coursepack, domain, rescue
 from .db import connect as db_connect
-from .db import init_db, write_tx
+from .db import init_db, read_tx, write_tx
 
 
 class ApiHandler(BaseHTTPRequestHandler):
@@ -489,6 +489,82 @@ def h_sync_refund(conn, m, body, q, api):
                                        api.PAY_URL)
 
 
+# -- 救援派工：救援队 / 装备 / 派工 / 接管 / 撤回 / 交回 ----------------------
+
+def h_rescue_create_team(conn, m, body, q):
+    with write_tx(conn):
+        return 201, rescue.create_team(conn, body)
+
+
+def h_rescue_list_teams(conn, m, body, q):
+    with read_tx(conn):
+        return 200, {"teams": rescue.list_teams(conn)}
+
+
+def h_rescue_create_equipment(conn, m, body, q):
+    with write_tx(conn):
+        return 201, rescue.create_equipment(conn, body)
+
+
+def h_rescue_list_equipment(conn, m, body, q):
+    with read_tx(conn):
+        return 200, {"equipment": rescue.list_equipment(conn)}
+
+
+def h_rescue_get_equipment(conn, m, body, q):
+    with read_tx(conn):
+        return 200, rescue.equipment_json(conn, int(m.group("eid")))
+
+
+def h_rescue_add_cover(conn, m, body, q):
+    with write_tx(conn):
+        return 201, rescue.add_cover(conn, int(m.group("eid")), body)
+
+
+def h_rescue_create_dispatch(conn, m, body, q):
+    with write_tx(conn):
+        payload, duplicated = rescue.create_dispatch(conn, body)
+    # 同请求号原样重送返回 200 + duplicated:true；首次发派工 201。
+    return (200 if duplicated else 201), payload
+
+
+def h_rescue_list_dispatches(conn, m, body, q):
+    with read_tx(conn):
+        return 200, {"dispatches": rescue.list_dispatches(
+            conn, status=q.get("status"),
+            order_id=int(q["order_id"]) if q.get("order_id") else None,
+            team_id=int(q["team_id"]) if q.get("team_id") else None)}
+
+
+def h_rescue_get_dispatch(conn, m, body, q):
+    with read_tx(conn):
+        return 200, {"dispatch": rescue.dispatch_json(
+            conn, int(m.group("did")))}
+
+
+def h_rescue_takeover(conn, m, body, q):
+    with write_tx(conn):
+        payload, _dup = rescue.takeover(conn, int(m.group("did")), body)
+    return 200, payload
+
+
+def h_rescue_withdraw(conn, m, body, q):
+    with write_tx(conn):
+        payload, _dup = rescue.withdraw(conn, int(m.group("did")), body)
+    return 200, payload
+
+
+def h_rescue_handover(conn, m, body, q):
+    with write_tx(conn):
+        payload, _dup = rescue.handover(conn, int(m.group("did")), body)
+    return 200, payload
+
+
+def h_rescue_resources(conn, m, body, q):
+    with read_tx(conn):
+        return 200, rescue.resource_overview(conn)
+
+
 # -- admin ------------------------------------------------------------------
 
 def h_assistance(conn, m, body, q):
@@ -496,9 +572,17 @@ def h_assistance(conn, m, body, q):
     for o in conn.execute("SELECT * FROM orders WHERE status='active' ORDER BY id"):
         oj = domain.order_json(conn, o)
         if oj["assistance_required"]:
+            live = rescue.live_dispatch_for_order(conn, o["id"])
+            if live is not None:
+                oj["rescue_dispatch"] = {
+                    "dispatch_id": live["id"],
+                    "dispatch_no": live["dispatch_no"],
+                    "status": live["status"],
+                    "team_id": live["team_id"]}
             orders.append(oj)
     return 200, {"count": len(orders),
-                 "message": "以下训练单需要现场协助（含训练员/选手信息）",
+                 "message": "以下训练单需要现场协助（含训练员/选手信息；"
+                            "已派救援工的单带 rescue_dispatch）",
                  "orders": orders}
 
 
@@ -506,10 +590,17 @@ def h_overview(conn, m, body, q):
     def count(sql, args=()):
         return conn.execute(sql, args).fetchone()[0]
     active_faults = domain.list_faults(conn, active_only=True)
+    # 救援接管已核实的旧步骤不再算普通在途指令（其正式回报若晚到仍可留存，
+    # 见 rescue.maybe_accept_rescue_late_report）；派工未接管时仍计入。
     pending = domain._rows(
         conn, """SELECT i.id, i.instr_no, i.order_id, o.order_no, o.climber_code
                  FROM instructions i JOIN orders o ON o.id=i.order_id
-                 WHERE i.status='pending' ORDER BY i.id""")
+                 WHERE i.status='pending'
+                   AND NOT EXISTS (
+                       SELECT 1 FROM rescue_dispatches d
+                       WHERE d.source_instruction_id = i.id
+                         AND d.verified_result IS NOT NULL)
+                 ORDER BY i.id""")
     assisted = [o["order_no"] for o in conn.execute(
         "SELECT * FROM orders WHERE status='active'")
         if domain.order_json(conn, o)["assistance_required"]]
@@ -532,7 +623,17 @@ def h_overview(conn, m, body, q):
             "orders_cancelled": count(
                 "SELECT COUNT(*) FROM orders WHERE status='cancelled'"),
             "instructions_pending": count(
-                "SELECT COUNT(*) FROM instructions WHERE status='pending'"),
+                """SELECT COUNT(*) FROM instructions WHERE status='pending'
+                   AND NOT EXISTS (
+                       SELECT 1 FROM rescue_dispatches d
+                       WHERE d.source_instruction_id=instructions.id
+                         AND d.verified_result IS NOT NULL)"""),
+            "rescue_verified_unreported": count(
+                """SELECT COUNT(*) FROM instructions i
+                   WHERE i.status='pending' AND EXISTS (
+                       SELECT 1 FROM rescue_dispatches d
+                       WHERE d.source_instruction_id=i.id
+                         AND d.verified_result IS NOT NULL)"""),
             "modifications_applied": count(
                 "SELECT COUNT(*) FROM modifications WHERE status='applied'"),
             "modifications_rejected": count(
@@ -562,6 +663,20 @@ def h_overview(conn, m, body, q):
                 "SELECT COUNT(*) FROM refunds WHERE status='success'"),
             "refunds_failed": count(
                 "SELECT COUNT(*) FROM refunds WHERE status='failed'"),
+            "rescue_teams": count("SELECT COUNT(*) FROM rescue_teams"),
+            "rescue_equipment": count("SELECT COUNT(*) FROM rescue_equipment"),
+            "rescue_covers": count(
+                "SELECT COUNT(*) FROM rescue_equipment_covers"),
+            "rescue_dispatches_dispatched": count(
+                "SELECT COUNT(*) FROM rescue_dispatches WHERE status='dispatched'"),
+            "rescue_dispatches_active": count(
+                "SELECT COUNT(*) FROM rescue_dispatches WHERE status='active'"),
+            "rescue_dispatches_closed": count(
+                "SELECT COUNT(*) FROM rescue_dispatches WHERE status='closed'"),
+            "rescue_dispatches_withdrawn": count(
+                "SELECT COUNT(*) FROM rescue_dispatches WHERE status='withdrawn'"),
+            "rescue_dispatches_auto_closed": count(
+                "SELECT COUNT(*) FROM rescue_dispatches WHERE status='auto_closed'"),
             "op_log_seq": count("SELECT COALESCE(MAX(seq),0) FROM op_log"),
         },
         "active_faults": active_faults,
@@ -659,6 +774,24 @@ ROUTES = [
     ("GET", r"^/api/refunds$", h_list_refunds),
     ("GET", r"^/api/refunds/(?P<rid>\d+)$", h_get_refund),
     ("POST", r"^/api/refunds/(?P<rid>\d+)/sync$", h_sync_refund),
+
+    # 救援派工：救援队 / 按件装备与覆盖组合 / 派工与生命周期 / 资源占用
+    ("POST", r"^/api/rescue/teams$", h_rescue_create_team),
+    ("GET", r"^/api/rescue/teams$", h_rescue_list_teams),
+    ("POST", r"^/api/rescue/equipment$", h_rescue_create_equipment),
+    ("GET", r"^/api/rescue/equipment$", h_rescue_list_equipment),
+    ("GET", r"^/api/rescue/equipment/(?P<eid>\d+)$", h_rescue_get_equipment),
+    ("POST", r"^/api/rescue/equipment/(?P<eid>\d+)/covers$", h_rescue_add_cover),
+    ("GET", r"^/api/rescue/resources$", h_rescue_resources),
+    ("POST", r"^/api/rescue/dispatches$", h_rescue_create_dispatch),
+    ("GET", r"^/api/rescue/dispatches$", h_rescue_list_dispatches),
+    ("GET", r"^/api/rescue/dispatches/(?P<did>\d+)$", h_rescue_get_dispatch),
+    ("POST", r"^/api/rescue/dispatches/(?P<did>\d+)/takeover$",
+     h_rescue_takeover),
+    ("POST", r"^/api/rescue/dispatches/(?P<did>\d+)/withdraw$",
+     h_rescue_withdraw),
+    ("POST", r"^/api/rescue/dispatches/(?P<did>\d+)/handover$",
+     h_rescue_handover),
 ]
 
 ROUTE_PATHS = [(method, pattern) for method, pattern, _ in ROUTES]
