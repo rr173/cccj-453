@@ -242,6 +242,7 @@ CREATE TABLE IF NOT EXISTS op_log (
 -- ===========================================================================
 
 -- 班次：指定一条现有线路版本、教练、UTC 起止时刻与人数上限。
+-- is_paid=1 为付费班：按名单签到成功即扣家庭课包一课时。
 CREATE TABLE IF NOT EXISTS sessions (
     id               INTEGER PRIMARY KEY,
     session_no       TEXT NOT NULL UNIQUE,
@@ -250,6 +251,7 @@ CREATE TABLE IF NOT EXISTS sessions (
     start_at         TEXT NOT NULL,   -- UTC 'YYYY-MM-DD HH:MM:SS'
     end_at           TEXT NOT NULL,
     capacity         INTEGER NOT NULL CHECK (capacity > 0),
+    is_paid          INTEGER NOT NULL DEFAULT 0,
     note             TEXT,
     created_at       TEXT NOT NULL DEFAULT (datetime('now'))
 );
@@ -346,6 +348,83 @@ CREATE TABLE IF NOT EXISTS checkins (
     UNIQUE (arrangement_id, member_code)
 );
 CREATE INDEX IF NOT EXISTS ix_checkin_session ON checkins(session_id);
+
+-- ===========================================================================
+-- 家庭课包：家庭账户 / 购买批次 / 扣课回执 / 退款申请
+-- ===========================================================================
+
+-- 家庭账户：一家人共用课时的户头。
+CREATE TABLE IF NOT EXISTS family_accounts (
+    id          INTEGER PRIMARY KEY,
+    code        TEXT NOT NULL UNIQUE,
+    name        TEXT,
+    created_at  TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+-- 课包购买批次：原付款编号全馆唯一（重送同内容取回原登记，冲突拒绝）。
+-- created_at 即登记时刻；只有 created_at <= 扣课发生时刻的批次才可承担该扣课。
+CREATE TABLE IF NOT EXISTS purchase_batches (
+    id                  INTEGER PRIMARY KEY,
+    batch_no            TEXT NOT NULL UNIQUE,
+    family_id           INTEGER NOT NULL REFERENCES family_accounts(id),
+    original_payment_no TEXT NOT NULL UNIQUE,
+    session_count       INTEGER NOT NULL CHECK (session_count > 0),
+    unit_price_cents    INTEGER NOT NULL CHECK (unit_price_cents >= 0),
+    valid_from          TEXT NOT NULL,   -- UTC 可用时段起点（含）
+    valid_to            TEXT NOT NULL,   -- UTC 可用时段终点（不含）
+    created_at          TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS ix_batch_family ON purchase_batches(family_id);
+
+-- 批次适用成员（与预约名单同一套成员编号）
+CREATE TABLE IF NOT EXISTS purchase_batch_members (
+    batch_id    INTEGER NOT NULL REFERENCES purchase_batches(id),
+    member_code TEXT NOT NULL,
+    PRIMARY KEY (batch_id, member_code)
+);
+
+-- 批次适用线路
+CREATE TABLE IF NOT EXISTS purchase_batch_routes (
+    batch_id INTEGER NOT NULL REFERENCES purchase_batches(id),
+    route_id INTEGER NOT NULL REFERENCES routes(id),
+    PRIMARY KEY (batch_id, route_id)
+);
+
+-- 扣课回执：付费班每次成功签到产生一条（与签到同事务，签到重送不重复扣）。
+-- occurred_at = 服务端首次办成该次签到的时刻，承担资格按它判定。
+CREATE TABLE IF NOT EXISTS session_debits (
+    id          INTEGER PRIMARY KEY,
+    debit_no    TEXT NOT NULL UNIQUE,
+    family_id   INTEGER NOT NULL REFERENCES family_accounts(id),
+    checkin_id  INTEGER NOT NULL UNIQUE REFERENCES checkins(id),
+    member_code TEXT NOT NULL,
+    route_id    INTEGER NOT NULL REFERENCES routes(id),
+    occurred_at TEXT NOT NULL,
+    created_at  TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS ix_debit_family ON session_debits(family_id);
+
+-- 退款申请：request_no 幂等（同号同内容取回原申请，冲突拒绝）。
+-- status: pending（在途，课时被冻结）/ success（课时永久扣除）/ failed（课时释放）。
+CREATE TABLE IF NOT EXISTS refunds (
+    id                  INTEGER PRIMARY KEY,
+    refund_no           TEXT NOT NULL UNIQUE,
+    request_no          TEXT NOT NULL UNIQUE,
+    family_id           INTEGER NOT NULL REFERENCES family_accounts(id),
+    batch_id            INTEGER NOT NULL REFERENCES purchase_batches(id),
+    original_payment_no TEXT NOT NULL,
+    sessions            INTEGER NOT NULL CHECK (sessions > 0),
+    amount_cents        INTEGER NOT NULL CHECK (amount_cents >= 0),
+    status              TEXT NOT NULL DEFAULT 'pending'
+                            CHECK (status IN ('pending', 'success', 'failed')),
+    sync_count          INTEGER NOT NULL DEFAULT 0,
+    last_error          TEXT,
+    created_at          TEXT NOT NULL DEFAULT (datetime('now')),
+    last_sync_at        TEXT,
+    resolved_at         TEXT
+);
+CREATE INDEX IF NOT EXISTS ix_refund_batch ON refunds(batch_id);
+CREATE INDEX IF NOT EXISTS ix_refund_family ON refunds(family_id);
 """
 
 
@@ -366,7 +445,15 @@ def connect(db_path: str | Path) -> sqlite3.Connection:
 def init_db(db_path: str | Path) -> sqlite3.Connection:
     conn = connect(db_path)
     conn.executescript(SCHEMA)
+    _migrate(conn)
     return conn
+
+
+def _migrate(conn: sqlite3.Connection) -> None:
+    """Idempotent column additions for databases created by older versions."""
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(sessions)")}
+    if cols and "is_paid" not in cols:
+        conn.execute("ALTER TABLE sessions ADD COLUMN is_paid INTEGER NOT NULL DEFAULT 0")
 
 
 @contextmanager

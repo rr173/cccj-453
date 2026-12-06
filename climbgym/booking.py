@@ -126,17 +126,20 @@ def create_session(conn, body: dict) -> dict:
     capacity = body.get("capacity")
     if not isinstance(capacity, int) or capacity <= 0:
         raise DomainError(400, "bad_capacity", "capacity 必须是正整数")
+    paid = 1 if body.get("paid") else 0
 
     cur = conn.execute(
         """INSERT INTO sessions
-           (session_no, route_version_id, trainer, start_at, end_at, capacity, note)
-           VALUES ('',?,?,?,?,?,?)""",
-        (vid, trainer, start, end, capacity, body.get("note")))
+           (session_no, route_version_id, trainer, start_at, end_at, capacity,
+            is_paid, note)
+           VALUES ('',?,?,?,?,?,?,?)""",
+        (vid, trainer, start, end, capacity, paid, body.get("note")))
     sid = cur.lastrowid
     conn.execute("UPDATE sessions SET session_no=? WHERE id=?",
                  (f"SES-{sid:04d}", sid))
     log_op(conn, "session_created", "session", sid,
-           f"SES-{sid:04d} version={vid} {start}~{end} cap={capacity}")
+           f"SES-{sid:04d} version={vid} {start}~{end} cap={capacity}"
+           f"{' paid' if paid else ''}")
     return session_json(conn, sid)
 
 
@@ -167,6 +170,7 @@ def session_json(conn, sid: int) -> dict:
         "start_at": s["start_at"],
         "end_at": s["end_at"],
         "capacity": s["capacity"],
+        "paid": bool(s["is_paid"]),
         "note": s["note"],
         "state": state,
         "route": {
@@ -1101,7 +1105,7 @@ def checkin(conn, body: dict) -> dict:
                           {"session_end_at": session["end_at"],
                            "server_now": now})
 
-    # 重复办理已成功的签到：取回原训练单。
+    # 重复办理已成功的签到：取回原训练单（付费班同时取回原扣课回执）。
     existing = _row(conn,
                     "SELECT * FROM checkins WHERE arrangement_id=? AND member_code=?",
                     (arr["id"], member))
@@ -1109,9 +1113,24 @@ def checkin(conn, body: dict) -> dict:
         from .domain import order_json
         order = conn.execute("SELECT * FROM orders WHERE id=?",
                              (existing["order_id"],)).fetchone()
-        return {"duplicated": True,
-                "checkin": _checkin_json(conn, existing["id"]),
-                "order": order_json(conn, order)}
+        result = {"duplicated": True,
+                  "checkin": _checkin_json(conn, existing["id"]),
+                  "order": order_json(conn, order)}
+        if session["is_paid"]:
+            from . import coursepack
+            result["debit"] = coursepack.debit_for_checkin_row(conn, existing["id"])
+        return result
+
+    # 付费班：签到请求必须指定家庭账户，成功签到即扣该账户一课时。
+    family = None
+    if session["is_paid"]:
+        fam_code = body.get("family_account")
+        fam_code = fam_code.strip() if isinstance(fam_code, str) else ""
+        if not fam_code:
+            raise DomainError(400, "missing_fields",
+                              "付费班签到需要 family_account（家庭账户编号）")
+        from . import coursepack
+        family = coursepack.family_row(conn, fam_code)
 
     # 按该班线路版本与教练走现有训练开单检查（无离场路径则不发单，可稍后再试）。
     order_payload = create_order(conn, {
@@ -1130,9 +1149,18 @@ def checkin(conn, body: dict) -> dict:
                  (f"CHK-{cid:04d}", cid))
     log_op(conn, "checkin", "checkin", cid,
            f"CHK-{cid:04d} arr={arr['arr_no']} member={member} order={order_id}")
-    return {"duplicated": False,
-            "checkin": _checkin_json(conn, cid),
-            "order": order_payload}
+    result = {"duplicated": False,
+              "checkin": _checkin_json(conn, cid),
+              "order": order_payload}
+    if session["is_paid"]:
+        # 扣课、签到、发训练单在同一事务内：无可承担课时时整体回滚，可再试。
+        # 承担资格按“该班线路 + 服务端首次办成签到的时刻”判定。
+        from . import coursepack
+        graph = version_graph(conn, session["route_version_id"])
+        result["debit"] = coursepack.debit_for_checkin(
+            conn, checkin_id=cid, family_id=family["id"],
+            member_code=member, route_id=graph["version"]["route_id"])
+    return result
 
 
 def _checkin_json(conn, checkin_id: int) -> dict:

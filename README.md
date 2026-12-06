@@ -8,6 +8,8 @@
 - **改装员**：提交多孔位拆装批次；服务在所有未结单仍有离场路径时才整批确认。
 - **现场**：接收稳定指令、回报 `arrived/stayed`、直接上报岩点缺陷、修理后复检。
 - **管理员**：只读评估“一次计划改装现在能不能做”，并查看故障后哪些人需要现场协助。
+- **前台**：登记家庭课包批次、为付费班按名单签到（成功即扣一课时）、申请退费。
+- **财务**：查询每批最多还可退多少，主动同步退款并与模拟付款服务台账对账。
 
 所有状态落在 SQLite，**重启进程后可继续办理**；并发写经
 `BEGIN IMMEDIATE` 串行化，`op_log.seq` 给出所有状态变更的完整先后顺序。
@@ -33,7 +35,16 @@ python3 sample.py --db /tmp/demo.db
 python3 sample_booking.py
 python3 sample_booking.py --db /tmp/booking.db   # 保留库以便复查
 
-# 运行自动化测试（38 个用例，含并发请领/并发回报/重启/满班互换/并发答复）
+# 家庭课包样例：付费班签到扣课 + 退费 + 应答丢失后对账（同时启动模拟付款服务）
+python3 sample_coursepack.py
+python3 sample_coursepack.py --db /tmp/gym.db --pay-db /tmp/pay.db   # 保留两个库
+
+# 独立模拟付款服务（不接真实支付；馆方服务用 --pay-url 指向它）
+python3 -m climbgym.paysim --db ./paysim.db --port 8100 --settle-ms 600
+python3 -m climbgym.server --db ./climbgym.db --port 8000 --pay-url http://127.0.0.1:8100
+
+# 运行自动化测试（60 个用例，含并发请领/并发回报/重启/满班互换/并发答复/
+# 课包扣课/退款重分配/应答丢失/并发同步）
 python3 -m unittest discover -s tests -v
 ```
 
@@ -100,6 +111,16 @@ curl http://127.0.0.1:8000/        # 服务与路由索引
     提交 `pass` 复检后，状态自动重算，可能恢复办理。
 14. 操作可查询：`/api/installations`、`/api/orders`、`/api/instructions/{id}`
     （含原回报）、`/api/faults`、`/api/modifications`、`/api/ops`。
+15. **课包承担规则**：付费班每次成功签到产生一条扣课回执；一笔扣课只能由在
+    该次签到首次办成时刻**已登记**、适用该成员与线路、且该时刻落在可用时段
+    `[valid_from, valid_to)` 内的批次课时承担。批次可用课时 = 购买 − 已退成功
+    − 在途退款。签到扣课与退款受理都以“全部扣课仍可足额承担”（二分匹配）为
+    闸门，因此该不变量始终成立；承担关系不固定，退款时可在当初适用的批次间
+    重分配。
+16. **退款两阶段**：申请受理（请求号幂等，在途冻结课时）→ 主动同步付款服务
+    （相同退款编号幂等重发）。确认成功永久扣除、确认失败才释放；应答无从确认
+    时保持待确认。终态用 `UPDATE ... WHERE status='pending'` 条件结算，并发、
+    重试、重启后都只结算一次。
 
 ---
 
@@ -126,6 +147,11 @@ curl http://127.0.0.1:8000/        # 服务与路由索引
 | `arrangements` | 正式安排（active/void）；换班生效即作废旧号、另开 `source=swap` 新号 |
 | `swap_sheets` / `swap_entries` | 联组换班单（pending/effective/failed、请求/实际截止、偏好留档）与入选组条目（目标班、志愿、答复） |
 | `checkins` | 按名单签到记录；成功时 `order_id` 指向已发出的训练单，`(arrangement,member)` 唯一支持重取 |
+| `family_accounts` | 家庭账户（一家人共用课时的户头，唯一 code） |
+| `purchase_batches` | 课包购买批次；`original_payment_no` 全馆唯一；`created_at` 即登记时刻 |
+| `purchase_batch_members` / `purchase_batch_routes` | 批次适用成员 / 适用线路 |
+| `session_debits` | 扣课回执：付费班每次成功签到一条；`occurred_at` 为服务端首次办成签到时刻；`checkin_id` 唯一 |
+| `refunds` | 退款申请；`request_no` 唯一幂等；`status=pending/success/failed`；在途课时冻结 |
 | `op_log` | 全局操作序列，`seq INTEGER PRIMARY KEY AUTOINCREMENT` 即提交全序 |
 
 建表脚本见 `climbgym/db.py`（服务启动时自动 `CREATE TABLE IF NOT EXISTS`）。
@@ -168,6 +194,13 @@ curl http://127.0.0.1:8000/        # 服务与路由索引
 | 409 | `appointment_closed` / `appointment_already_in_swap` / `arrangement_void` | 预约已终结 / 已在待确认单 / 安排编号已作废 |
 | 409 | `deadline_passed` / `swap_deadline_passed` / `swap_sheet_closed` | 换班单建单即截止 / 答复时已截止 / 单据已终结 |
 | 409 | `not_checkin_window` | 不在班次开始后、结束前的签到窗口 |
+| 400 | `bad_sessions` / `bad_price` | 课时数 / 每课时金额（分）非法 |
+| 404 | `family_not_found` / `payment_not_found` / `refund_not_found` / `batch_not_found` / `debit_not_found` | 家庭课包资源不存在 |
+| 409 | `family_exists` / `payment_no_conflict` | 家庭编号冲突 / 原付款编号已登记且内容不一致 |
+| 409 | `no_usable_sessions` | 付费班签到时没有可承担本次扣课的课时（整体失败，可再试） |
+| 409 | `refund_exceeds_available` / `refund_not_coverable` | 退款超过该批可退课时 / 退后扣课无法足额承担 |
+| 409 | `refund_request_conflict` | 退款请求号已对应另一笔申请 |
+| 503 | `payment_not_configured` | 馆方服务未配置模拟付款服务地址，不能同步退款 |
 
 ---
 
@@ -477,6 +510,8 @@ curl -s "$B/api/ops?limit=200"
 # 团体课新增：session_created/appointment_booked/appointment_cancelled/
 # swap_sheet_created/swap_reply/swap_sheet_effective/swap_sheet_failed/
 # group_swapped/checkin
+# 家庭课包新增：family_created/batch_registered/session_debited/
+# refund_requested/refund_success/refund_failed
 ```
 
 ### 5.10 团体课：班次 / 团体预约 / 联组换班 / 按名单签到
@@ -608,6 +643,121 @@ curl -s "$B/api/checkins?session_id=1"     # 查询；也支持 ?arrangement_id=
 
 ---
 
+### 5.11 家庭课包：批次登记 / 付费班扣课 / 退费与对账
+
+> 一家人共用课时。课包按**购买批次**登记：有些批次只适用于特定成员和线路。
+> 付费班每次成功签到扣一课时；退费从指定购买批次原路退回，由**独立的本地
+> 模拟付款服务**完成（不接真实支付）。所有时间仍是服务端 UTC。
+
+#### (1) 家庭账户与批次登记
+
+```bash
+# 建家庭账户
+curl -s -X POST $B/api/family-accounts -H 'Content-Type: application/json' \
+  -d '{"code":"FAM-LIN","name":"林家"}'            # 重号 -> 409 family_exists
+
+# 登记购买批次：原付款编号、课时数、每课时整数金额（分）、适用成员、
+# 适用线路、UTC 可用时段 [valid_from, valid_to)（含起点、不含终点）
+curl -s -X POST $B/api/family-accounts/FAM-LIN/batches -H 'Content-Type: application/json' \
+  -d '{"original_payment_no":"PAY-2026-1201","session_count":10,
+       "unit_price_cents":12000,"member_codes":["小林","小夏"],
+       "route_ids":[1],"valid_from":"2026-11-01 00:00:00",
+       "valid_to":"2027-05-01 00:00:00"}'
+# -> 201 批次视图（PB-0001）
+# 原付款编号全馆唯一：原样重送 -> 200 duplicated:true 取回原登记；
+# 同编号内容冲突 -> 409 payment_no_conflict
+```
+
+#### (2) 付费班签到扣课
+
+建班时加 `"paid": true` 即付费班（`GET /api/sessions/*` 视图含 `paid`）。
+付费班签到必须指定家庭账户；**扣课、签到、发训练单在同一事务内一起办成**，
+任何一步失败整体回滚、可稍后再试；重送已成功的签到取回原训练单与原扣课回执。
+
+```bash
+curl -s -X POST $B/api/checkins -H 'Content-Type: application/json' \
+  -d '{"arrangement_no":"ARR-0001","member_code":"小林","family_account":"FAM-LIN"}'
+# -> 201 {"duplicated":false,"checkin":{...},"order":{...},
+#         "debit":{"debit_no":"DB-0001","occurred_at":"...","route_id":1,...}}
+```
+
+承担规则：一笔扣课只能由**在该次签到首次办成时刻已经登记**、适用该成员、
+适用该班次线路、且该时刻落在可用时段内的批次承担。后来登记的批次即使可用
+时段追溯到过去，也不能承担此前的签到。没有可承担课时 -> `409
+no_usable_sessions`（在途退款课时同样不可用）。预约与换班不扣课；免费班与
+散客 `POST /api/orders` 流程不变。
+
+#### (3) 退款申请（请求号幂等）
+
+```bash
+curl -s -X POST $B/api/refunds -H 'Content-Type: application/json' \
+  -d '{"request_no":"REQ-0003","original_payment_no":"PAY-2026-1201","sessions":8}'
+# -> 201 {"refund_no":"RF-0001","amount_cents":96000,"status":"pending",...}
+# 同请求号同内容重送 -> 200 duplicated:true；内容冲突 -> 409 refund_request_conflict
+```
+
+受理条件：扣除这些课时以及已退回和正在退款的课时后，该家庭**每笔已发生的
+扣课仍能在当初适用的批次间找到足额承担**（承担关系可重分配：小林的课当时
+甲、乙各可承担一课时，退甲时改由乙承担；若乙只供其他成员使用，甲这课时就
+不能退）。课包到期也可退尚能退的课时。拒绝码：
+`refund_exceeds_available`（超过该批可退课时）、`refund_not_coverable`
+（退后扣课无法足额承担，details 含 `max_refundable_now`）。
+
+#### (4) 同步退款与对账
+
+受理后退款处于 `pending`（在途课时被冻结，不能承担新签到）。财务主动同步：
+
+```bash
+curl -s -X POST $B/api/refunds/1/sync
+# -> 200 {"outcome":"processing|success|failed|unconfirmed|already_*","refund":{...}}
+```
+
+馆方向模拟付款服务发送**退款编号、原付款编号、退款金额**；付款服务对相同
+退款编号与参数只处理一次，每次请求返回该笔当前状态
+（`processing/success/failed`，终态不再变化；同号参数冲突拒绝）。
+确认 `success` 则课时永久扣除；确认 `failed` 才释放冻结课时。网络超时、
+请求中断或响应无从确认时 `outcome=unconfirmed`，退款保持 `pending`，
+财务可再次同步——进程重启、重复请求、多个并发同步都不会多退或多放课时；
+等待付款服务期间其他家庭照常签到和申请退款（HTTP 调用不持有数据库锁）。
+
+账户查询（财务看板）：
+
+```bash
+curl -s $B/api/family-accounts/FAM-LIN
+# {"totals":{...},"batches":[{"batch_no":"PB-0001","refunded_sessions":8,
+#    "inflight_sessions":0,"committed_sessions":2,"max_refundable_now":0,...}],
+#  "debits":[已扣课回执...],"refunds":[退款申请进度...]}
+curl -s "$B/api/refunds?family_id=1&status=pending"   # 按家庭/状态过滤
+curl -s $B/api/refunds/1                               # 单笔详情
+```
+
+- `refunded_sessions`：已退（确认成功，永久扣除）；`inflight_sessions`：在途冻结；
+- `committed_sessions`：被已发生扣课锁定、当前不能退的课时；
+- `max_refundable_now`：**在当前承诺下该批最多还可申请退的课时数**。
+
+#### (5) 本地模拟付款服务（独立进程、独立库）
+
+```bash
+python3 -m climbgym.paysim --db ./paysim.db --port 8100 --settle-ms 600
+# 馆方服务启动时指向它：
+python3 -m climbgym.server --db ./climbgym.db --pay-url http://127.0.0.1:8100
+```
+
+- `POST /api/pay/refunds` `{refund_no, original_payment_no, amount_cents}`：
+  相同退款编号+相同参数只处理一次并返回当前状态；参数冲突 `409
+  refund_param_conflict`；新退款 `settle_ms` 毫秒内为 `processing`。
+- `GET /api/pay/refunds` / `GET /api/pay/refunds/{refund_no}`：台账（对账用）。
+- 演示/测试控制端点：`POST /_control/drop {"count":1}`（下次请求处理并落库
+  但丢弃应答）、`POST /_control/outcome {"refund_no":"RF-0007","terminal":"failed"}`
+  （脚本化终态）。
+
+**应答丢失如何继续办理**（`python3 sample_coursepack.py` 第 6 章完整演示）：
+退款已到账但首个应答丢失 -> 馆方 `unconfirmed`，退款保持 `pending`、课时
+冻结；付款服务台账里该笔已是终态且只有一条记录；财务再次 `sync`（相同退款
+编号重发，付款服务不会重复处理）-> 取回终态，馆方与台账逐笔对上。
+
+---
+
 ## 6. 最短完整工作流（可直接复制串联）
 
 ```bash
@@ -687,6 +837,12 @@ curl -s -X POST $B/api/instructions/$INS/reports -H 'Content-Type: application/j
 - **到期不占位**：每个写事务开头、以及服务启动时都执行 `sweep_expired`，
   把截止时刻已过的待确认单置 `failed/expired` 并释放全部席位与预约锁定；
   只读查询用 `effective_status=expired` 实时反映，重启后有效待确认单可继续办理。
+- **课包与退款**：批次登记、签到扣课、退款受理同样在单个 `BEGIN IMMEDIATE`
+  事务内“检查 + 写入”；扣课承担可行性是确定性二分匹配（按扣课发生时刻、
+  登记时刻、成员/线路/时段过滤）。退款同步的 HTTP 调用**不持有数据库事务**，
+  应答落库用条件更新结算，因此等待付款服务期间其他请求照常办理，且并发
+  同步/重试/重启不会多退或多放课时。模拟付款服务自身也是
+  `BEGIN IMMEDIATE` + 退款编号唯一约束，保证同号只处理一次。
 
 本地模拟不接设备：所谓“现场”由调用方（或 `sample.py` / 测试中的 HTTP 客户端）
 扮演，服务只保证指令、回报、状态与审计的一致性。
@@ -701,15 +857,19 @@ curl -s -X POST $B/api/instructions/$INS/reports -H 'Content-Type: application/j
 │   ├── __init__.py
 │   ├── db.py        # SQLite schema、连接(WAL/busy_timeout)、写事务、op_log
 │   ├── domain.py    # 图/路径、可用性、订单状态机、请领闸门、批次投影与评估、序列化
-│   ├── booking.py   # 班次/团体预约/联组换班选班算法与生命周期/按名单签到
+│   ├── booking.py   # 班次/团体预约/联组换班选班算法与生命周期/按名单签到（含付费班扣课入口）
+│   ├── coursepack.py # 家庭课包：批次登记、扣课承担匹配、退款受理与付款服务同步
+│   ├── paysim.py    # 独立本地模拟付款服务（单独进程/库，幂等退款，不接真实支付）
 │   └── server.py    # stdlib http.server 路由与 JSON API、make_server/main
 ├── tests/
 │   ├── test_climbgym.py   # 18 个 HTTP 级用例（岩点/训练单/改装，含并发与重启）
-│   └── test_booking.py    # 20 个 HTTP 级用例（预约/满班互换/截止/签到/并发答复/重启）
-├── sample.py         # 可运行中文剧情样例（两条线路共用岩点 + 延迟回报改变改装可行性）
-├── sample_booking.py # 可运行团体课样例（满班互换、整单失效、按名单签到、重启延续）
-├── data/             # 样例数据库目录（sample.py 默认写 data/sample.db）
-└── README.md         # 本文件
+│   ├── test_booking.py    # 20 个 HTTP 级用例（预约/满班互换/截止/签到/并发答复/重启）
+│   └── test_coursepack.py # 21 个 HTTP 级用例（课包/扣课/退款规则/应答丢失/并发同步）
+├── sample.py           # 可运行中文剧情样例（两条线路共用岩点 + 延迟回报改变改装可行性）
+├── sample_booking.py   # 可运行团体课样例（满班互换、整单失效、按名单签到、重启延续）
+├── sample_coursepack.py # 可运行课包样例（签到扣课、退款同步、应答丢失后对账）
+├── data/               # 样例数据库目录（sample.py 默认写 data/sample.db）
+└── README.md           # 本文件
 ```
 
 ## 10. 约定与边界

@@ -18,13 +18,14 @@ import sys
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from . import booking, domain
+from . import booking, coursepack, domain
 from .db import connect as db_connect
 from .db import init_db, write_tx
 
 
 class ApiHandler(BaseHTTPRequestHandler):
     DB_PATH: str = "climbgym.db"
+    PAY_URL: str | None = None  # 独立模拟付款服务地址（--pay-url）
     daemon_threads = True
     server_version = "ClimbGymBackend/1.0"
 
@@ -84,7 +85,11 @@ class ApiHandler(BaseHTTPRequestHandler):
                 m = re.match(pattern, path)
                 if not m:
                     continue
-                status, payload = fn(conn, m, body, query)
+                if fn is h_sync_refund:
+                    # 该处理器需要本服务实例的 PAY_URL 配置
+                    status, payload = fn(conn, m, body, query, self)
+                else:
+                    status, payload = fn(conn, m, body, query)
                 self._send_json(status, payload)
                 return
             self._send_json(404, {"error": {
@@ -427,6 +432,63 @@ def h_list_checkins(conn, m, body, q):
         conn, session_id=session_id, arrangement_id=arrangement_id)}
 
 
+# -- 家庭课包：家庭账户 / 购买批次 / 扣课回执 / 退款 --------------------------
+
+def h_create_family(conn, m, body, q):
+    with write_tx(conn):
+        return 201, coursepack.create_family(conn, body)
+
+
+def h_list_families(conn, m, body, q):
+    return 200, {"families": coursepack.list_families(conn)}
+
+
+def h_get_family(conn, m, body, q):
+    code = urllib.parse.unquote(m.group("fcode"))
+    return 200, coursepack.family_json(
+        conn, coursepack.family_row(conn, code)["id"])
+
+
+def h_register_batch(conn, m, body, q):
+    code = urllib.parse.unquote(m.group("fcode"))
+    with write_tx(conn):
+        created, view = coursepack.register_batch(conn, code, body)
+        # 同原付款编号同内容重送：200 取回原登记；新登记 201。
+        if not created:
+            view = {**view, "duplicated": True}
+        return (201 if created else 200), view
+
+
+def h_get_batch(conn, m, body, q):
+    return 200, coursepack.batch_json(conn, int(m.group("bid")))
+
+
+def h_apply_refund(conn, m, body, q):
+    with write_tx(conn):
+        created, view = coursepack.apply_refund(conn, body)
+        if not created:
+            view = {**view, "duplicated": True}
+        return (201 if created else 200), view
+
+
+def h_list_refunds(conn, m, body, q):
+    family_id = int(q["family_id"]) if q.get("family_id") else None
+    status = q.get("status")
+    return 200, {"refunds": coursepack.list_refunds(
+        conn, family_id=family_id, status=status)}
+
+
+def h_get_refund(conn, m, body, q):
+    return 200, coursepack.refund_json(conn, int(m.group("rid")))
+
+
+def h_sync_refund(conn, m, body, q, api):
+    # sync_refund 自行管理事务：调用付款服务时不持有数据库锁，
+    # 等待期间其他家庭照常签到/退款。
+    return 200, coursepack.sync_refund(conn, int(m.group("rid")),
+                                       api.PAY_URL)
+
+
 # -- admin ------------------------------------------------------------------
 
 def h_assistance(conn, m, body, q):
@@ -491,6 +553,15 @@ def h_overview(conn, m, body, q):
             "swap_sheets_failed": count(
                 "SELECT COUNT(*) FROM swap_sheets WHERE status='failed'"),
             "checkins_total": count("SELECT COUNT(*) FROM checkins"),
+            "family_accounts": count("SELECT COUNT(*) FROM family_accounts"),
+            "purchase_batches": count("SELECT COUNT(*) FROM purchase_batches"),
+            "session_debits": count("SELECT COUNT(*) FROM session_debits"),
+            "refunds_pending": count(
+                "SELECT COUNT(*) FROM refunds WHERE status='pending'"),
+            "refunds_success": count(
+                "SELECT COUNT(*) FROM refunds WHERE status='success'"),
+            "refunds_failed": count(
+                "SELECT COUNT(*) FROM refunds WHERE status='failed'"),
             "op_log_seq": count("SELECT COALESCE(MAX(seq),0) FROM op_log"),
         },
         "active_faults": active_faults,
@@ -576,18 +647,32 @@ ROUTES = [
 
     ("POST", r"^/api/checkins$", h_checkin),
     ("GET", r"^/api/checkins$", h_list_checkins),
+
+    # 家庭课包：家庭账户 / 购买批次 / 退款
+    ("POST", r"^/api/family-accounts$", h_create_family),
+    ("GET", r"^/api/family-accounts$", h_list_families),
+    ("GET", r"^/api/family-accounts/(?P<fcode>[^/]+)$", h_get_family),
+    ("POST", r"^/api/family-accounts/(?P<fcode>[^/]+)/batches$", h_register_batch),
+    ("GET", r"^/api/batches/(?P<bid>\d+)$", h_get_batch),
+
+    ("POST", r"^/api/refunds$", h_apply_refund),
+    ("GET", r"^/api/refunds$", h_list_refunds),
+    ("GET", r"^/api/refunds/(?P<rid>\d+)$", h_get_refund),
+    ("POST", r"^/api/refunds/(?P<rid>\d+)/sync$", h_sync_refund),
 ]
 
 ROUTE_PATHS = [(method, pattern) for method, pattern, _ in ROUTES]
 
 
-def make_server(db_path: str, host: str = "127.0.0.1", port: int = 0) -> ThreadingHTTPServer:
+def make_server(db_path: str, host: str = "127.0.0.1", port: int = 0,
+                pay_url: str | None = None) -> ThreadingHTTPServer:
     init_conn = init_db(db_path)
     # 重启后继续处理有效的待确认单：已到期的单立即失效、不再占位。
     with write_tx(init_conn):
         booking.sweep_expired(init_conn)
     init_conn.close()
-    handler = type("BoundApiHandler", (ApiHandler,), {"DB_PATH": str(db_path)})
+    handler = type("BoundApiHandler", (ApiHandler,),
+                   {"DB_PATH": str(db_path), "PAY_URL": pay_url})
     httpd = ThreadingHTTPServer((host, port), handler)
     httpd.daemon_threads = True
     return httpd
@@ -600,11 +685,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--host", default=os.environ.get("CLIMBGYM_HOST", "127.0.0.1"))
     parser.add_argument("--port", type=int,
                         default=int(os.environ.get("CLIMBGYM_PORT", "8000")))
+    parser.add_argument("--pay-url", default=os.environ.get("CLIMBGYM_PAY_URL"),
+                        help="独立模拟付款服务地址，如 http://127.0.0.1:8100"
+                             "（或 $CLIMBGYM_PAY_URL）；不配置则退款同步不可用")
     args = parser.parse_args(argv)
 
-    httpd = make_server(args.db, args.host, args.port)
+    httpd = make_server(args.db, args.host, args.port, pay_url=args.pay_url)
     host, port = httpd.server_address[:2]
     print(f"ClimbGym backend listening on http://{host}:{port}  (db={args.db})")
+    print(f"模拟付款服务: {args.pay_url or '未配置（退款同步不可用）'}")
     print("API 说明见 README.md；按 Ctrl+C 停止。")
     try:
         httpd.serve_forever(poll_interval=0.2)
